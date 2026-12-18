@@ -358,16 +358,16 @@ fun NavigatorApp(
                     if (mapSettings.enabled) {
                         Spacer(Modifier.height(10.dp))
                         Text(
-                            text = "Độ phóng bản đồ",
+                            text = "Phạm vi bản đồ Vector 466×466",
                             fontSize = 12.sp,
                             color = Color(0xFF94A3B8),
                         )
                         Spacer(Modifier.height(4.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             listOf(
-                                14 to "Z14 Rộng",
-                                15 to "Z15 Vừa",
-                                16 to "Z16 Gần",
+                                14 to "Rộng 600m",
+                                15 to "Vừa 320m",
+                                16 to "Gần 180m",
                             ).forEach { (z, label) ->
                                 OptionChip(
                                     label = label,
@@ -387,7 +387,7 @@ fun NavigatorApp(
                         )
                         Spacer(Modifier.height(4.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            listOf(2, 4, 6, 10).forEach { sec ->
+                            listOf(1, 2, 4, 6).forEach { sec ->
                                 OptionChip(
                                     label = "${sec}s",
                                     selected = mapSettings.refreshIntervalSec == sec,

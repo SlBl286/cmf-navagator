@@ -6,8 +6,6 @@
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod icons;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
-mod map_tile;
-#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod nav;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod proto;

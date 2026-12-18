@@ -2,7 +2,10 @@
 //! Pure black background, high contrast, smooth anti-aliased Vietnamese TrueType text.
 
 use crate::icons::{self, AMBER, CYAN, DIM, GREEN, RED};
-use crate::nav::{Maneuver, NavState, RoadSign, Screen, format_distance, format_eta_vi, write_bytes, write_u32};
+use crate::nav::{
+    Maneuver, NavState, RoadSign, SEG_MINOR, SEG_PRIMARY, SEG_ROUTE, SEG_SECONDARY, Screen,
+    format_distance, format_eta_vi, write_bytes, write_u32,
+};
 use crate::vn_font::{self, FontSize};
 use cmf_wp2_ui::color::{BLACK, Rgb, WHITE};
 use cmf_wp2_ui::{C, SIZE, Surface, draw, geom};
@@ -163,34 +166,83 @@ fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
 }
 
 fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
-    let has_raster = state.map_tile.has_tile();
-    let bg_col = if has_raster {
-        state.map_tile.draw(surf);
-        crate::map_tile::PALETTE[0]
-    } else {
-        // Fallback: circular radar grid + vector segments until first raster tile arrives
-        let radar_ring = Rgb(20, 44, 56);
-        draw::ring(surf, C, C, 92, 94, radar_ring, BLACK);
-        draw::ring(surf, C, C, 178, 180, radar_ring, BLACK);
+    let hc = state.map_high_contrast;
+    let bg_col = if hc { BLACK } else { Rgb(15, 21, 28) };
+    surf.rect(0, 0, SIZE, SIZE, bg_col.rgb565());
 
-        let seg_count = state.map_seg_count as usize;
-        let road_col = Rgb(120, 155, 180);
-        for seg in &state.map_segs[..seg_count] {
-            let x0 = C + (seg.x0 as i32 * 18) / 10;
-            let y0 = C + (seg.y0 as i32 * 18) / 10;
-            let x1 = C + (seg.x1 as i32 * 18) / 10;
-            let y1 = C + (seg.y1 as i32 * 18) / 10;
-            draw::line(surf, x0, y0, x1, y1, 5, road_col, BLACK);
+    // Subtle distance reference rings (466x466 native anti-aliased)
+    let ring_col = if hc { Rgb(24, 32, 42) } else { Rgb(26, 36, 48) };
+    draw::ring(surf, C, C, 96, 98, ring_col, bg_col);
+    draw::ring(surf, C, C, 184, 186, ring_col, bg_col);
+
+    // Native 466x466 1:1 anti-aliased vector roads & blue route in z-order (minor -> secondary -> primary -> route)
+    let seg_count = state.map_seg_count as usize;
+    let segs = &state.map_segs[..seg_count];
+
+    let minor_col = if hc { Rgb(135, 155, 175) } else { Rgb(84, 102, 122) };
+    let sec_col = if hc { Rgb(232, 240, 248) } else { Rgb(164, 184, 204) };
+    let pri_col = if hc { Rgb(255, 206, 68) } else { Rgb(224, 166, 56) };
+    let route_glow = Rgb(48, 178, 242);
+    let route_core = Rgb(38, 132, 255);
+
+    for seg in segs {
+        if seg.kind == SEG_MINOR {
+            draw::line(
+                surf,
+                C + (seg.x0 as i32) * 2,
+                C + (seg.y0 as i32) * 2,
+                C + (seg.x1 as i32) * 2,
+                C + (seg.y1 as i32) * 2,
+                4,
+                minor_col,
+                bg_col,
+            );
         }
-        BLACK
-    };
+    }
+    for seg in segs {
+        if seg.kind == SEG_SECONDARY {
+            draw::line(
+                surf,
+                C + (seg.x0 as i32) * 2,
+                C + (seg.y0 as i32) * 2,
+                C + (seg.x1 as i32) * 2,
+                C + (seg.y1 as i32) * 2,
+                7,
+                sec_col,
+                bg_col,
+            );
+        }
+    }
+    for seg in segs {
+        if seg.kind == SEG_PRIMARY {
+            draw::line(
+                surf,
+                C + (seg.x0 as i32) * 2,
+                C + (seg.y0 as i32) * 2,
+                C + (seg.x1 as i32) * 2,
+                C + (seg.y1 as i32) * 2,
+                11,
+                pri_col,
+                bg_col,
+            );
+        }
+    }
+    for seg in segs {
+        if seg.kind == SEG_ROUTE {
+            let x0 = C + (seg.x0 as i32) * 2;
+            let y0 = C + (seg.y0 as i32) * 2;
+            let x1 = C + (seg.x1 as i32) * 2;
+            let y1 = C + (seg.y1 as i32) * 2;
+            draw::line(surf, x0, y0, x1, y1, 15, route_glow, bg_col);
+            draw::line(surf, x0, y0, x1, y1, 9, route_core, route_glow);
+        }
+    }
 
     // Rider heading-up Google Maps blue navigation puck at center (C, C)
-    let gblue = Rgb(38, 132, 255);
     draw::disc(surf, C, C, 15, WHITE, bg_col);
-    draw::disc(surf, C, C, 12, gblue, WHITE);
-    draw::line(surf, C, C - 8, C - 6, C + 5, 3, WHITE, gblue);
-    draw::line(surf, C, C - 8, C + 6, C + 5, 3, WHITE, gblue);
+    draw::disc(surf, C, C, 12, route_core, WHITE);
+    draw::line(surf, C, C - 8, C - 6, C + 5, 3, WHITE, route_core);
+    draw::line(surf, C, C - 8, C + 6, C + 5, 3, WHITE, route_core);
 
     // Top 24h clock inside subtle dark pill
     if let Some((hh, mm)) = ctx.clock {
@@ -226,7 +278,7 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
 
     let sub = if !state.street_name.is_empty() {
         state.street_name.as_str()
-    } else if !has_raster && state.map_seg_count == 0 {
+    } else if state.map_seg_count == 0 {
         "Đang tải bản đồ..."
     } else {
         ""

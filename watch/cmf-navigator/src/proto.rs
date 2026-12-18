@@ -10,8 +10,11 @@ pub const MSG_NAV_STATE: u8 = 0x01;
 pub const MSG_NAV_TEXT: u8 = 0x02;
 pub const MSG_NAV_STOP: u8 = 0x03;
 pub const MSG_MAP_VECTORS: u8 = 0x04;
-pub const MSG_MAP_TILE: u8 = 0x05;
 pub const MSG_SYNC_REQ: u8 = 0x81;
+
+pub const MAP_FLAG_FIRST: u8 = 1 << 0;
+pub const MAP_FLAG_LAST: u8 = 1 << 1;
+pub const MAP_FLAG_HIGH_CONTRAST: u8 = 1 << 2;
 
 pub const FLAG_ACTIVE: u8 = 1 << 0;
 pub const FLAG_ARRIVED: u8 = 1 << 1;
@@ -56,20 +59,11 @@ pub fn apply(state: &mut NavState, pkt: &[u8]) -> Effect {
             state.active = false;
             state.arrived = pkt[4] == 1;
             state.map_seg_count = 0;
-            state.map_tile.clear();
+            state.map_staging_count = 0;
             state.packets_rx = state.packets_rx.wrapping_add(1);
             Effect::Updated { buzz_turn: false, buzz_speed: false }
         }
         MSG_MAP_VECTORS => apply_map_vectors(state, pkt),
-        MSG_MAP_TILE => {
-            state.live_ble = true;
-            state.packets_rx = state.packets_rx.wrapping_add(1);
-            if state.map_tile.apply_chunk(pkt) {
-                Effect::Updated { buzz_turn: false, buzz_speed: false }
-            } else {
-                Effect::None
-            }
-        }
         _ => Effect::None,
     }
 }
@@ -158,25 +152,50 @@ fn apply_map_vectors(state: &mut NavState, pkt: &[u8]) -> Effect {
     if pkt.len() < 8 || pkt.len() > 128 {
         return Effect::None;
     }
+    let frame_id = pkt[4];
+    let flags = pkt[5];
     let radius_10m = pkt[6].max(5);
-    let count = (pkt[7] as usize).min(MAX_MAP_SEGS);
-    if pkt.len() < 8 + count * 4 {
+    let count = pkt[7] as usize;
+    if pkt.len() < 8 + count * 5 {
         return Effect::None;
     }
     state.live_ble = true;
-    state.map_radius_m = (radius_10m as u16) * 10;
-    state.map_seg_count = count as u8;
+    state.packets_rx = state.packets_rx.wrapping_add(1);
+
+    let is_first = (flags & MAP_FLAG_FIRST) != 0;
+    let is_last = (flags & MAP_FLAG_LAST) != 0;
+
+    if is_first || frame_id != state.map_staging_frame {
+        state.map_staging_frame = frame_id;
+        state.map_staging_count = 0;
+    }
+
+    let mut dst = state.map_staging_count as usize;
     for i in 0..count {
-        let off = 8 + i * 4;
-        state.map_segs[i] = MapSeg {
+        if dst >= MAX_MAP_SEGS {
+            break;
+        }
+        let off = 8 + i * 5;
+        state.map_staging[dst] = MapSeg {
             x0: pkt[off] as i8,
             y0: pkt[off + 1] as i8,
             x1: pkt[off + 2] as i8,
             y1: pkt[off + 3] as i8,
+            kind: pkt[off + 4],
         };
+        dst += 1;
     }
-    state.packets_rx = state.packets_rx.wrapping_add(1);
-    Effect::Updated { buzz_turn: false, buzz_speed: false }
+    state.map_staging_count = dst as u8;
+
+    if is_last {
+        state.map_radius_m = (radius_10m as u16) * 10;
+        state.map_high_contrast = (flags & MAP_FLAG_HIGH_CONTRAST) != 0;
+        state.map_seg_count = state.map_staging_count;
+        state.map_segs[..dst].copy_from_slice(&state.map_staging[..dst]);
+        Effect::Updated { buzz_turn: false, buzz_speed: false }
+    } else {
+        Effect::None
+    }
 }
 
 #[cfg(test)]
@@ -252,16 +271,17 @@ mod tests {
     #[test]
     fn decode_map_vectors_packet() {
         let mut s = NavState::new();
-        let pkt: [u8; 16] = [
+        let pkt: [u8; 18] = [
             b'C', b'N', VERSION, MSG_MAP_VECTORS,
-            1, 0, 25, 2, // seq=1, flags=0, radius=250m, count=2
-            (-50i8) as u8, 0, 50, 0,
-            0, (-80i8) as u8, 0, 80,
+            1, MAP_FLAG_FIRST | MAP_FLAG_LAST | MAP_FLAG_HIGH_CONTRAST, 32, 2,
+            (-50i8) as u8, 0, 50, 0, 2,
+            0, (-80i8) as u8, 0, 80, 3,
         ];
         assert_eq!(apply(&mut s, &pkt), Effect::Updated { buzz_turn: false, buzz_speed: false });
-        assert_eq!(s.map_radius_m, 250);
+        assert_eq!(s.map_radius_m, 320);
+        assert!(s.map_high_contrast);
         assert_eq!(s.map_seg_count, 2);
-        assert_eq!(s.map_segs[0], MapSeg { x0: -50, y0: 0, x1: 50, y1: 0 });
-        assert_eq!(s.map_segs[1], MapSeg { x0: 0, y0: -80, x1: 0, y1: 80 });
+        assert_eq!(s.map_segs[0], MapSeg { x0: -50, y0: 0, x1: 50, y1: 0, kind: 2 });
+        assert_eq!(s.map_segs[1], MapSeg { x0: 0, y0: -80, x1: 0, y1: 80, kind: 3 });
     }
 }

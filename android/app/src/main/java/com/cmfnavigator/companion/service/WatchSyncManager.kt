@@ -3,7 +3,7 @@ package com.cmfnavigator.companion.service
 import android.content.Context
 import com.cmfnavigator.companion.intelligence.LatLon
 import com.cmfnavigator.companion.intelligence.MapSettingsStore
-import com.cmfnavigator.companion.intelligence.MapTileRenderer
+import com.cmfnavigator.companion.intelligence.MapStyle
 import com.cmfnavigator.companion.intelligence.OsmOverpassProvider
 import com.cmfnavigator.companion.intelligence.RoadIntelSnapshot
 import com.cmfnavigator.companion.intelligence.RouteProvider
@@ -45,7 +45,6 @@ object WatchSyncManager {
     private var session: KSession? = null
     private var speedTracker: GpsSpeedTracker? = null
     private val osmProvider = OsmOverpassProvider()
-    private val mapTileRenderer = MapTileRenderer()
     @Volatile private var lastRoadIntel: RoadIntelSnapshot = RoadIntelSnapshot()
     @Volatile private var activeRoutePolyline: List<LatLon> = emptyList()
     @Volatile private var lastLat: Double? = null
@@ -107,11 +106,10 @@ object WatchSyncManager {
                             ),
                             snapshot = false,
                         )
-                        sendMapVectorsIfDue(fix.lat, fix.lon, fix.bearingDeg)
-                        sendMapTileIfDue(
+                        sendVectorMapIfDue(
                             lat = fix.lat,
                             lon = fix.lon,
-                            bearingDeg = fix.bearingDeg ?: lastBearing,
+                            bearingDeg = fix.bearingDeg,
                             routePolyline = activeRoutePolyline,
                             maneuver = cur.maneuver,
                             distanceMeters = cur.distanceMeters,
@@ -122,21 +120,6 @@ object WatchSyncManager {
             }
         }
         speedTracker?.start()
-    }
-
-    private suspend fun sendMapVectorsIfDue(lat: Double, lon: Double, bearingDeg: Float?) {
-        val s = session ?: return
-        val now = System.currentTimeMillis()
-        if (now - lastMapSentAtMs < 2000L) return
-        val segs = osmProvider.extractMapSegments(lat, lon, bearingDeg, radiusMeters = 250.0, maxSegs = 24)
-        if (segs.isEmpty()) return
-        lastMapSentAtMs = now
-        sendMutex.withLock {
-            runCatching {
-                s.send(NavProtocol.encodeMapVectors(seq, 250, segs))
-                NavigationBus.recordTx(seq)
-            }
-        }
     }
 
     fun setRouteDestination(rawQuery: String) {
@@ -153,11 +136,12 @@ object WatchSyncManager {
             NavigationBus.log(
                 "Đã tải tuyến → ${plan.destinationLabel} (${plan.polyline.size} điểm, ${plan.distanceMeters / 1000.0}km)"
             )
+            osmProvider.evaluate(fromLat, fromLon, lastBearing)
             val cur = NavigationBus.state.value.currentNav
-            sendMapTileIfDue(
+            sendVectorMapIfDue(
                 lat = fromLat,
                 lon = fromLon,
-                bearingDeg = lastBearing,
+                bearingDeg = speedTracker?.lastFix?.bearingDeg,
                 routePolyline = plan.polyline,
                 maneuver = cur?.maneuver ?: Maneuver.STRAIGHT,
                 distanceMeters = cur?.distanceMeters ?: 100,
@@ -176,14 +160,21 @@ object WatchSyncManager {
     ) {
         scope.launch {
             osmProvider.evaluate(lat, lon, bearingDeg)
-            sendMapTileIfDue(lat, lon, bearingDeg, routePolyline, maneuver, distanceMeters, force = true)
+            val snappedRoute = RouteProvider.fetchOsrmRoute(
+                fromLat = lat,
+                fromLon = lon,
+                toLat = 21.0318,
+                toLon = 105.8512,
+                destinationLabel = "Hồ Hoàn Kiếm",
+            )?.polyline ?: routePolyline
+            sendVectorMapIfDue(lat, lon, bearingDeg, snappedRoute, maneuver, distanceMeters, force = true)
         }
     }
 
-    private fun sendMapTileIfDue(
+    private fun sendVectorMapIfDue(
         lat: Double,
         lon: Double,
-        bearingDeg: Float,
+        bearingDeg: Float?,
         routePolyline: List<LatLon>,
         maneuver: Maneuver,
         distanceMeters: Int,
@@ -198,22 +189,31 @@ object WatchSyncManager {
         if (mapTileJob?.isActive == true) return
         lastTileSentAtMs = now
         mapTileJob = scope.launch {
-                val rle = mapTileRenderer.renderTileRle(
+            val radiusM = when (cfg.zoom) {
+                14 -> 600.0
+                16 -> 180.0
+                else -> 320.0
+            }
+            val segs = osmProvider.extractStyledVectorMap(
                 lat = lat,
                 lon = lon,
-                bearingDeg = if (cfg.headingUp) bearingDeg else 0f,
+                bearingDeg = bearingDeg,
+                headingUp = cfg.headingUp,
+                radiusMeters = radiusM,
                 routePolyline = routePolyline,
                 maneuver = maneuver,
                 distanceMeters = distanceMeters,
-                zoom = cfg.zoom,
-                style = cfg.style,
                 showRouteLine = cfg.showRouteLine,
-                styledRoads = osmProvider.getCachedStyledRoads(),
-            ) ?: return@launch
+            )
+            if (segs.isEmpty()) return@launch
             mapTileFrameId = (mapTileFrameId + 1) and 0xFF
             val frameId = mapTileFrameId
-            val chunks = NavProtocol.encodeMapTileChunks(frameId, rle)
-            if (chunks.isEmpty()) return@launch
+            val chunks = NavProtocol.encodeMapVectorChunks(
+                frameId = frameId,
+                radiusMeters = radiusM.toInt(),
+                segments = segs,
+                highContrast = cfg.style == MapStyle.HIGH_CONTRAST,
+            )
             for (pkt in chunks) {
                 if (session !== s) return@launch
                 val ok = sendMutex.withLock {
@@ -224,9 +224,9 @@ object WatchSyncManager {
                     }.getOrDefault(false)
                 }
                 if (!ok) return@launch
-                delay(15)
+                delay(10)
             }
-            NavigationBus.log("TX MAP_TILE #$frameId Z${cfg.zoom} (${rle.size}B / ${chunks.size} pkts)")
+            NavigationBus.log("TX VECTOR_MAP #$frameId (${segs.size} segs / ${chunks.size} pkts, ${radiusM.toInt()}m)")
         }
     }
 
@@ -462,11 +462,11 @@ object WatchSyncManager {
                 lastLon = lon
                 val bearing = fix?.bearingDeg ?: lastBearing
                 scope.launch {
-                    osmProvider.evaluate(lat, lon, bearing)
-                    sendMapTileIfDue(
+                    osmProvider.evaluate(lat, lon, fix?.bearingDeg)
+                    sendVectorMapIfDue(
                         lat = lat,
                         lon = lon,
-                        bearingDeg = bearing,
+                        bearingDeg = fix?.bearingDeg,
                         routePolyline = activeRoutePolyline,
                         maneuver = enriched.maneuver,
                         distanceMeters = enriched.distanceMeters,

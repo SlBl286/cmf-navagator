@@ -2,7 +2,6 @@
 //! Pure `no_std` so the same types run on the CMF Watch Pro 2 and in host unit tests.
 
 pub const TEXT_BUF_LEN: usize = 96;
-use crate::map_tile::MapTile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -106,7 +105,12 @@ impl RoadSign {
     }
 }
 
-pub const MAX_MAP_SEGS: usize = 24;
+pub const MAX_MAP_SEGS: usize = 80;
+
+pub const SEG_MINOR: u8 = 0;
+pub const SEG_SECONDARY: u8 = 1;
+pub const SEG_PRIMARY: u8 = 2;
+pub const SEG_ROUTE: u8 = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapSeg {
@@ -114,10 +118,11 @@ pub struct MapSeg {
     pub y0: i8,
     pub x1: i8,
     pub y1: i8,
+    pub kind: u8,
 }
 
 impl MapSeg {
-    pub const ZERO: Self = Self { x0: 0, y0: 0, x1: 0, y1: 0 };
+    pub const ZERO: Self = Self { x0: 0, y0: 0, x1: 0, y1: 0, kind: 0 };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,9 +205,12 @@ pub struct NavState {
     pub destination: TextBuf,
     pub instruction_vi: TextBuf,
     pub map_radius_m: u16,
+    pub map_high_contrast: bool,
     pub map_seg_count: u8,
     pub map_segs: [MapSeg; MAX_MAP_SEGS],
-    pub map_tile: MapTile,
+    pub map_staging_frame: u8,
+    pub map_staging_count: u8,
+    pub map_staging: [MapSeg; MAX_MAP_SEGS],
     #[cfg(test)]
     pub mock_index: usize,
     pub last_seq: Option<u8>,
@@ -229,9 +237,12 @@ impl NavState {
             destination: TextBuf::new(),
             instruction_vi: TextBuf::new(),
             map_radius_m: 0,
+            map_high_contrast: false,
             map_seg_count: 0,
             map_segs: [MapSeg::ZERO; MAX_MAP_SEGS],
-            map_tile: MapTile::new(),
+            map_staging_frame: 0,
+            map_staging_count: 0,
+            map_staging: [MapSeg::ZERO; MAX_MAP_SEGS],
             #[cfg(test)]
             mock_index: 0,
             last_seq: None,
@@ -257,9 +268,10 @@ impl NavState {
         self.street_name.set("");
         self.destination.set("");
         self.instruction_vi.set("");
-        self.map_radius_m = 250;
+        self.map_radius_m = 320;
+        self.map_high_contrast = false;
         self.map_seg_count = 0;
-        self.map_tile.clear();
+        self.map_staging_count = 0;
         self.last_seq = None;
         self.packets_rx = 0;
     }

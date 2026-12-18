@@ -51,6 +51,7 @@ class MapTileRenderer {
         style: MapStyle = MapStyle.NIGHT,
         showRouteLine: Boolean = true,
         styledRoads: List<StyledRoad> = emptyList(),
+        source: MapSource = MapSource.ARCGIS_DARK,
     ): ByteArray? = withContext(Dispatchers.IO) {
         val z = zoom.coerceIn(14, 16)
         val (tx, ty) = latLonToTile(lat, lon, z)
@@ -61,7 +62,7 @@ class MapTileRenderer {
         var fetchedAny = false
         for (dy in 0..1) {
             for (dx in 0..1) {
-                val px = fetchTilePixels(z, baseTx + dx, baseTy + dy)
+                val px = fetchTilePixels(source, z, baseTx + dx, baseTy + dy)
                 if (px != null) {
                     tiles[dy * 2 + dx] = px
                     fetchedAny = true
@@ -103,13 +104,17 @@ class MapTileRenderer {
                         indices[rowOff + ox] = 0
                     } else {
                         val argb = tile[(sy % TILE_PX) * TILE_PX + (sx % TILE_PX)]
-                        val c = remapVoyager(argb, style)
-                        // When crisp OSM vector roads are available, keep only clean water(2)/parks(3) from raster
-                        indices[rowOff + ox] = if (hasVectorRoads && c != 2 && c != 3) 0 else c.toByte()
+                        val c = remapTilePixel(argb, source, style)
+                        // When crisp OSM vector roads are available on daylight sources, keep water/parks clean
+                        indices[rowOff + ox] = if (hasVectorRoads && source != MapSource.ARCGIS_DARK && c != 2 && c != 3) {
+                            0
+                        } else {
+                            c.toByte()
+                        }
                     }
                 }
             }
-            // If no vector roads yet, dilate raster roads by 1px so thin roads become bold & unbroken
+            // Dilate raster roads by 1px when not overlaid by vector roads
             if (!hasVectorRoads) {
                 dilateRoads(indices)
             }
@@ -149,20 +154,24 @@ class MapTileRenderer {
         if (rle.size > NavProtocol.MAP_TILE_MAX_RLE_BYTES) null else rle
     }
 
-    private fun fetchTilePixels(z: Int, x: Int, y: Int): IntArray? {
+    private fun fetchTilePixels(source: MapSource, z: Int, x: Int, y: Int): IntArray? {
         val n = 1 shl z
         val wx = ((x % n) + n) % n
         if (y < 0 || y >= n) return null
-        val key = (z.toLong() shl 44) or (wx.toLong() shl 22) or y.toLong()
+        val key = (source.ordinal.toLong() shl 56) or (z.toLong() shl 44) or (wx.toLong() shl 22) or y.toLong()
         synchronized(tileCache) {
             tileCache[key]?.let { return it }
         }
 
-        val urls = arrayOf(
-            "https://a.basemaps.cartocdn.com/rastertiles/voyager_nolabels/$z/$wx/$y.png",
-            "https://b.basemaps.cartocdn.com/rastertiles/voyager_nolabels/$z/$wx/$y.png",
-            "https://tile.openstreetmap.org/$z/$wx/$y.png",
-        )
+        val arcgisUrl = "https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/$z/$y/$wx"
+        val gmapsUrl = "https://mt1.google.com/vt/lyrs=m&hl=vi&x=$wx&y=$y&z=$z"
+        val osmUrl = "https://tile.openstreetmap.org/$z/$wx/$y.png"
+
+        val urls = when (source) {
+            MapSource.ARCGIS_DARK -> arrayOf(arcgisUrl, gmapsUrl, osmUrl)
+            MapSource.GOOGLE_MAPS -> arrayOf(gmapsUrl, arcgisUrl, osmUrl)
+            MapSource.OSM -> arrayOf(osmUrl, arcgisUrl, gmapsUrl)
+        }
         for (urlStr in urls) {
             val pixels = downloadPngPixels(urlStr)
             if (pixels != null) {
@@ -354,17 +363,61 @@ class MapTileRenderer {
             }
         }
 
-        fun remapVoyager(argb: Int, style: MapStyle): Int {
-            val base = remapVoyagerToNightMode(argb)
+        fun remapTilePixel(argb: Int, source: MapSource, style: MapStyle): Int {
+            val base = when (source) {
+                MapSource.ARCGIS_DARK -> remapArcGisDark(argb)
+                MapSource.GOOGLE_MAPS -> remapGoogleMaps(argb)
+                MapSource.OSM -> remapVoyagerToNightMode(argb)
+            }
             if (style != MapStyle.HIGH_CONTRAST) return base
             return when (base) {
-                1 -> 0      // drop dim buildings for maximum road clarity in sunlight
-                5 -> 7      // boost residential streets to bright cool gray
-                7 -> 15     // boost secondary streets to crisp white
-                8 -> 9      // boost primary roads to bright gold
+                1 -> 0
+                5, 6 -> 7
+                7 -> 15
+                8 -> 9
                 else -> base
             }
         }
+
+        /**
+         * Remaps ArcGIS World_Dark_Gray_Base (clean label-free dark gray canvas):
+         * water (<50 luma) -> 2 (Water Blue), land (50..85) -> 0 (OLED Dark),
+         * streets (86..125) -> 7 (Cool Gray), major roads (>125) -> 8 (Gold).
+         */
+        fun remapArcGisDark(argb: Int): Int {
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            val luma = (r * 3 + g * 6 + b) / 10
+            return when {
+                luma < 48 -> 2      // lakes & rivers
+                luma >= 122 -> 8    // major highways / arterial roads
+                luma >= 84 -> 7     // streets & alleys
+                else -> 0           // clean OLED dark land
+            }
+        }
+
+        /**
+         * Remaps Google Maps daylight tiles (`mt1.google.com/vt/lyrs=m`) into our 16-color Night Mode palette.
+         */
+        fun remapGoogleMaps(argb: Int): Int {
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+
+            // 1. Water (rivers, lakes — light cyan/blue)
+            if (b > r + 15 && b > 175 && r < 210) return 2
+            // 2. Parks & green spaces
+            if (g > r + 10 && g > b + 4 && g > 185) return 3
+            // 3. Expressways / primary highways (Google slate-blue or warm amber/orange)
+            if ((b > r + 10 && b in 120..185 && r in 80..145) || (r > 215 && b < 170 && r - b > 45)) return 8
+            // 4. Streets (Google Maps light blue-gray road strokes #C8D4DF / #D6DEE6)
+            if (b >= r && r in 182..226 && g in 192..234 && b in 200..242) return 7
+            // 5. Clean OLED dark land
+            return 0
+        }
+
+        fun remapVoyager(argb: Int, style: MapStyle): Int = remapTilePixel(argb, MapSource.OSM, style)
 
         /** Draws crisp, unbroken OSM vector roads ordered by hierarchy (minor -> secondary -> highway). */
         private fun drawStyledVectorRoads(

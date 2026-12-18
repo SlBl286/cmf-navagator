@@ -46,6 +46,7 @@ data class MapSegment(
     val y0: Int,
     val x1: Int,
     val y1: Int,
+    val kind: Int = 0, // 0=minor, 1=secondary, 2=primary, 3=active blue route
 )
 
 data class NavUpdate(
@@ -82,6 +83,15 @@ object NavProtocol {
     const val MSG_MAP_VECTORS: Byte = 0x04
     const val MSG_MAP_TILE: Byte = 0x05
     const val MSG_SYNC_REQ: Byte = 0x81.toByte()
+
+    const val SEG_MINOR: Int = 0
+    const val SEG_SECONDARY: Int = 1
+    const val SEG_PRIMARY: Int = 2
+    const val SEG_ROUTE: Int = 3
+
+    const val MAP_FLAG_FIRST: Int = 1 shl 0
+    const val MAP_FLAG_LAST: Int = 1 shl 1
+    const val MAP_FLAG_HIGH_CONTRAST: Int = 1 shl 2
 
     const val MAP_TILE_CHUNK_PAYLOAD: Int = 118
     const val MAP_TILE_MAX_RLE_BYTES: Int = 4096
@@ -178,32 +188,69 @@ object NavProtocol {
         if (arrived) 1 else 0,
     )
 
+    /**
+     * Encodes up to 80 typed vector map segments (5 bytes each) into <=128-byte K-channel packets
+     * (`24` segments per packet = `8 + 24*5 = 128` bytes).
+     */
+    fun encodeMapVectorChunks(
+        frameId: Int,
+        radiusMeters: Int,
+        segments: List<MapSegment>,
+        highContrast: Boolean = false,
+    ): List<ByteArray> {
+        val capped = segments.take(80)
+        if (capped.isEmpty()) return emptyList()
+        val radius10m = (radiusMeters / 10).coerceIn(5, 255)
+        val perPacket = 24
+        val totalChunks = (capped.size + perPacket - 1) / perPacket
+        val out = ArrayList<ByteArray>(totalChunks)
+        for (c in 0 until totalChunks) {
+            val start = c * perPacket
+            val end = (start + perPacket).coerceAtMost(capped.size)
+            val count = end - start
+            var flags = 0
+            if (c == 0) flags = flags or MAP_FLAG_FIRST
+            if (c == totalChunks - 1) flags = flags or MAP_FLAG_LAST
+            if (highContrast) flags = flags or MAP_FLAG_HIGH_CONTRAST
+            val pkt = ByteArray(8 + count * 5).apply {
+                this[0] = MAGIC_0
+                this[1] = MAGIC_1
+                this[2] = VERSION
+                this[3] = MSG_MAP_VECTORS
+                this[4] = (frameId and 0xFF).toByte()
+                this[5] = flags.toByte()
+                this[6] = radius10m.toByte()
+                this[7] = count.toByte()
+                for (i in 0 until count) {
+                    val seg = capped[start + i]
+                    val off = 8 + i * 5
+                    this[off] = seg.x0.coerceIn(-120, 120).toByte()
+                    this[off + 1] = seg.y0.coerceIn(-120, 120).toByte()
+                    this[off + 2] = seg.x1.coerceIn(-120, 120).toByte()
+                    this[off + 3] = seg.y1.coerceIn(-120, 120).toByte()
+                    this[off + 4] = (seg.kind and 0x0F).toByte()
+                }
+            }
+            out.add(pkt)
+        }
+        return out
+    }
+
     fun encodeMapVectors(
         seq: Int,
         radiusMeters: Int,
         segments: List<MapSegment>,
-    ): ByteArray {
-        val count = segments.size.coerceAtMost(24)
-        val radius10m = (radiusMeters / 10).coerceIn(5, 255)
-        return ByteArray(8 + count * 4).apply {
+    ): ByteArray = encodeMapVectorChunks(seq, radiusMeters, segments.take(24)).firstOrNull()
+        ?: ByteArray(8).apply {
             this[0] = MAGIC_0
             this[1] = MAGIC_1
             this[2] = VERSION
             this[3] = MSG_MAP_VECTORS
             this[4] = (seq and 0xFF).toByte()
-            this[5] = 0
-            this[6] = radius10m.toByte()
-            this[7] = count.toByte()
-            for (i in 0 until count) {
-                val seg = segments[i]
-                val off = 8 + i * 4
-                this[off] = seg.x0.coerceIn(-100, 100).toByte()
-                this[off + 1] = seg.y0.coerceIn(-100, 100).toByte()
-                this[off + 2] = seg.x1.coerceIn(-100, 100).toByte()
-                this[off + 3] = seg.y1.coerceIn(-100, 100).toByte()
-            }
+            this[5] = (MAP_FLAG_FIRST or MAP_FLAG_LAST).toByte()
+            this[6] = (radiusMeters / 10).coerceIn(5, 255).toByte()
+            this[7] = 0
         }
-    }
 
     /**
      * Splits an RLE-compressed 152x152 16-color map frame into <=128-byte K-channel chunks.

@@ -1,12 +1,15 @@
 package com.cmfnavigator.companion.intelligence
 
+import com.cmfnavigator.companion.protocol.Maneuver
 import com.cmfnavigator.companion.protocol.MapSegment
+import com.cmfnavigator.companion.protocol.NavProtocol
 import com.cmfnavigator.companion.protocol.RoadSign
 import com.cmfnavigator.companion.service.NavigationBus
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -46,6 +49,170 @@ class OsmOverpassProvider(
     ): RoadIntelSnapshot {
         refreshCacheIfNeeded(lat, lon)
         return evaluateCached(lat, lon, bearingDeg)
+    }
+
+    /**
+     * Extracts up to 80 typed vector segments (`[-120..120]` mapped 2x -> native 466x466 OLED):
+     * - Up to 56 OSM roads prioritized by road hierarchy (primary -> secondary -> residential)
+     * - Up to 24 active Google Blue route segments (real OSRM polyline or road-aligned maneuver guide).
+     * When [bearingDeg] is null (stationary indoors) and [headingUp] is true, snaps heading to the nearest road!
+     */
+    fun extractStyledVectorMap(
+        lat: Double,
+        lon: Double,
+        bearingDeg: Float?,
+        headingUp: Boolean = true,
+        radiusMeters: Double = 320.0,
+        routePolyline: List<LatLon> = emptyList(),
+        maneuver: Maneuver = Maneuver.NONE,
+        distanceMeters: Int = 0,
+        showRouteLine: Boolean = true,
+        roads: List<StyledRoad> = cachedStyledRoads,
+    ): List<MapSegment> {
+        val metersPerLat = 111_320.0
+        val metersPerLon = 111_320.0 * cos(Math.toRadians(lat)).coerceAtLeast(0.1)
+
+        // Snap heading to nearest road if stationary indoors and headingUp is enabled
+        val effectiveHeadingDeg = if (!headingUp) {
+            0.0
+        } else {
+            bearingDeg?.toDouble() ?: snapHeadingToNearestRoad(lat, lon, roads, metersPerLat, metersPerLon)
+        }
+        val headingRad = Math.toRadians(effectiveHeadingDeg)
+        val cosH = cos(headingRad)
+        val sinH = sin(headingRad)
+
+        fun project(pLat: Double, pLon: Double): Pair<Int, Int> {
+            val e = (pLon - lon) * metersPerLon
+            val n = (pLat - lat) * metersPerLat
+            val sx = ((e * cosH - n * sinH) / radiusMeters * 116.0).roundToInt()
+            val sy = (-(e * sinH + n * cosH) / radiusMeters * 116.0).roundToInt()
+            return sx to sy
+        }
+
+        val roadCandidates = ArrayList<Pair<Double, MapSegment>>()
+        val maxLatDiff = (radiusMeters * 1.45) / metersPerLat
+        val maxLonDiff = (radiusMeters * 1.45) / metersPerLon
+
+        for (road in roads) {
+            val pts = road.points
+            for (i in 0 until pts.size - 1) {
+                val p0 = pts[i]
+                val p1 = pts[i + 1]
+                if (abs(p0.lat - lat) > maxLatDiff && abs(p1.lat - lat) > maxLatDiff) continue
+                if (abs(p0.lon - lon) > maxLonDiff && abs(p1.lon - lon) > maxLonDiff) continue
+
+                val (sx0, sy0) = project(p0.lat, p0.lon)
+                val (sx1, sy1) = project(p1.lat, p1.lon)
+                if ((sx0 < -122 && sx1 < -122) || (sx0 > 122 && sx1 > 122)) continue
+                if ((sy0 < -122 && sy1 < -122) || (sy0 > 122 && sy1 > 122)) continue
+                if (sx0 == sx1 && sy0 == sy1) continue
+
+                val midE = ((p0.lon + p1.lon) * 0.5 - lon) * metersPerLon
+                val midN = ((p0.lat + p1.lat) * 0.5 - lat) * metersPerLat
+                val distSq = midE * midE + midN * midN
+                // Prioritize primary/secondary highways so major arterials are never dropped
+                val priorityScore = distSq - road.tier * 25_000.0
+                roadCandidates += priorityScore to MapSegment(
+                    x0 = sx0.coerceIn(-120, 120),
+                    y0 = sy0.coerceIn(-120, 120),
+                    x1 = sx1.coerceIn(-120, 120),
+                    y1 = sy1.coerceIn(-120, 120),
+                    kind = road.tier.coerceIn(0, 2),
+                )
+            }
+        }
+
+        val result = ArrayList<MapSegment>(80)
+        roadCandidates.sortBy { it.first }
+        for (i in 0 until roadCandidates.size.coerceAtMost(56)) {
+            result += roadCandidates[i].second
+        }
+
+        if (showRouteLine) {
+            if (routePolyline.size >= 2) {
+                var addedRoute = 0
+                for (i in 0 until routePolyline.size - 1) {
+                    if (addedRoute >= 24) break
+                    val p0 = routePolyline[i]
+                    val p1 = routePolyline[i + 1]
+                    if (abs(p0.lat - lat) > maxLatDiff && abs(p1.lat - lat) > maxLatDiff) continue
+                    if (abs(p0.lon - lon) > maxLonDiff && abs(p1.lon - lon) > maxLonDiff) continue
+                    val (sx0, sy0) = project(p0.lat, p0.lon)
+                    val (sx1, sy1) = project(p1.lat, p1.lon)
+                    if ((sx0 < -122 && sx1 < -122) || (sx0 > 122 && sx1 > 122)) continue
+                    if ((sy0 < -122 && sy1 < -122) || (sy0 > 122 && sy1 > 122)) continue
+                    if (sx0 == sx1 && sy0 == sy1) continue
+                    result += MapSegment(
+                        x0 = sx0.coerceIn(-120, 120),
+                        y0 = sy0.coerceIn(-120, 120),
+                        x1 = sx1.coerceIn(-120, 120),
+                        y1 = sy1.coerceIn(-120, 120),
+                        kind = NavProtocol.SEG_ROUTE,
+                    )
+                    addedRoute++
+                }
+            } else if (maneuver != Maneuver.NONE && maneuver != Maneuver.ARRIVE) {
+                val turnPx = ((distanceMeters / radiusMeters) * 116.0).roundToInt().coerceIn(22, 74)
+                val turnY = -turnPx
+                result += MapSegment(0, 0, 0, turnY, NavProtocol.SEG_ROUTE)
+                val (ex, ey) = when (maneuver) {
+                    Maneuver.LEFT -> -56 to turnY
+                    Maneuver.SLIGHT_LEFT, Maneuver.KEEP_LEFT -> -36 to (turnY - 40)
+                    Maneuver.SHARP_LEFT -> -42 to (turnY + 34)
+                    Maneuver.RIGHT -> 56 to turnY
+                    Maneuver.SLIGHT_RIGHT, Maneuver.KEEP_RIGHT -> 36 to (turnY - 40)
+                    Maneuver.SHARP_RIGHT -> 42 to (turnY + 34)
+                    Maneuver.UTURN_LEFT -> {
+                        result += MapSegment(0, turnY, -20, turnY, NavProtocol.SEG_ROUTE)
+                        -20 to (turnY + 46)
+                    }
+                    Maneuver.UTURN_RIGHT -> {
+                        result += MapSegment(0, turnY, 20, turnY, NavProtocol.SEG_ROUTE)
+                        20 to (turnY + 46)
+                    }
+                    else -> 0 to (turnY - 44)
+                }
+                val sx = when (maneuver) {
+                    Maneuver.UTURN_LEFT -> -20
+                    Maneuver.UTURN_RIGHT -> 20
+                    else -> 0
+                }
+                result += MapSegment(sx, turnY, ex.coerceIn(-120, 120), ey.coerceIn(-120, 120), NavProtocol.SEG_ROUTE)
+            }
+        }
+
+        return result
+    }
+
+    private fun snapHeadingToNearestRoad(
+        lat: Double,
+        lon: Double,
+        roads: List<StyledRoad>,
+        metersPerLat: Double,
+        metersPerLon: Double,
+    ): Double {
+        var bestDistSq = 60.0 * 60.0
+        var bestBearing = 0.0
+        for (road in roads) {
+            val pts = road.points
+            for (i in 0 until pts.size - 1) {
+                val p0 = pts[i]
+                val p1 = pts[i + 1]
+                val midE = ((p0.lon + p1.lon) * 0.5 - lon) * metersPerLon
+                val midN = ((p0.lat + p1.lat) * 0.5 - lat) * metersPerLat
+                val dSq = midE * midE + midN * midN
+                if (dSq < bestDistSq) {
+                    val dE = (p1.lon - p0.lon) * metersPerLon
+                    val dN = (p1.lat - p0.lat) * metersPerLat
+                    if (dE * dE + dN * dN > 4.0) {
+                        bestDistSq = dSq
+                        bestBearing = (Math.toDegrees(atan2(dE, dN)) + 360.0) % 360.0
+                    }
+                }
+            }
+        }
+        return bestBearing
     }
 
     /**

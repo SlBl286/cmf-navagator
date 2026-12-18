@@ -87,18 +87,24 @@ class NavProtocolTest {
     }
 
     @Test
-    fun `encodeMapVectors packs segments under 128 bytes`() {
+    fun `encodeMapVectors packs typed segments under 128 bytes`() {
         val segs = listOf(
-            MapSegment(-50, 0, 50, 0),
-            MapSegment(0, -80, 0, 80),
+            MapSegment(-50, 0, 50, 0, kind = NavProtocol.SEG_PRIMARY),
+            MapSegment(0, -80, 0, 80, kind = NavProtocol.SEG_ROUTE),
         )
-        val pkt = NavProtocol.encodeMapVectors(seq = 1, radiusMeters = 250, segments = segs)
+        val chunks = NavProtocol.encodeMapVectorChunks(
+            frameId = 1,
+            radiusMeters = 320,
+            segments = segs,
+            highContrast = true,
+        )
+        assertEquals(1, chunks.size)
         val expected = byteArrayOf(
             'C'.code.toByte(), 'N'.code.toByte(), 1, 0x04,
-            1, 0, 25, 2,
-            (-50).toByte(), 0, 50, 0,
-            0, (-80).toByte(), 0, 80,
+            1, (NavProtocol.MAP_FLAG_FIRST or NavProtocol.MAP_FLAG_LAST or NavProtocol.MAP_FLAG_HIGH_CONTRAST).toByte(), 32, 2,
+            (-50).toByte(), 0, 50, 0, 2,
+            0, (-80).toByte(), 0, 80, 3,
         )
-        assertArrayEquals(expected, pkt)
+        assertArrayEquals(expected, chunks[0])
     }
 }
