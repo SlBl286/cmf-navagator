@@ -1,0 +1,131 @@
+<#
+.SYNOPSIS
+  Build, test, and package the CMF Navigator Rust watch application (.wp2app).
+.DESCRIPTION
+  1. Ensures watch/.sdk/cmf-watch-sdk is available.
+  2. Runs host unit tests (protocol, formatting, Vietnamese font, UI framebuffer smoke tests).
+  3. Generates the 96x96 app launcher icon (.wp2icon).
+  4. Cross-compiles for thumbv7em-none-eabi (ARM Cortex-M4/M7).
+  5. Extracts raw binary with llvm-objcopy and packs watch/target/cmf-navigator.wp2app.
+#>
+param(
+    [switch]$SkipTests,
+    [switch]$Sim
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$WatchDir = Join-Path $RepoRoot "watch"
+$SdkDir   = Join-Path $WatchDir ".sdk\cmf-watch-sdk"
+$TargetDir = Join-Path $WatchDir "target"
+
+if (-not (Test-Path $SdkDir)) {
+    Write-Host "Cloning fmctools/cmf-watch-sdk into $SdkDir..."
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $SdkDir) | Out-Null
+    git clone --depth 1 https://github.com/fmctools/cmf-watch-sdk.git $SdkDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to clone cmf-watch-sdk" }
+}
+
+New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
+
+# 1. Host unit tests
+if (-not $SkipTests) {
+    Write-Host "`n=== 1. Running host unit tests ==="
+    Push-Location $WatchDir
+    try {
+        cargo test --target x86_64-pc-windows-msvc -p cmf-navigator
+        if ($LASTEXITCODE -ne 0) { throw "Unit tests failed" }
+    } finally { Pop-Location }
+}
+
+# 2. Generate 96x96 navigation arrow PNG icon and convert to .wp2icon
+$IconPng = Join-Path $TargetDir "cmf-navigator-icon.png"
+$IconWp2 = Join-Path $TargetDir "cmf-navigator.wp2icon"
+Write-Host "`n=== 2. Generating 96x96 .wp2icon ==="
+python -c @"
+import struct, zlib, math
+w, h = 96, 96
+rows = []
+for y in range(h):
+    row = bytearray([0])
+    for x in range(w):
+        dx, dy = x - 47.5, y - 47.5
+        dist = math.hypot(dx, dy)
+        if dist > 46.5:
+            r, g, b, a = 0, 0, 0, 0
+        elif dist > 42.5:
+            r, g, b, a = 0, 212, 255, 255
+        else:
+            # Navigation chevron pointing up
+            in_tri = (y >= 18 and y <= 74 and abs(dx) <= (y - 18) * 0.48)
+            in_cut = (y > 58 and abs(dx) < (y - 58) * 1.45)
+            if in_tri and not in_cut:
+                if dx >= 0:
+                    r, g, b, a = 255, 255, 255, 255
+                else:
+                    r, g, b, a = 0, 212, 255, 255
+            else:
+                r, g, b, a = 10, 20, 30, 255
+        row.extend((r, g, b, a))
+    rows.append(bytes(row))
+def chunk(t, d):
+    return struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + chunk(b'IDAT', zlib.compress(b''.join(rows))) + chunk(b'IEND', b'')
+open(r'$IconPng', 'wb').write(png)
+"@
+if ($LASTEXITCODE -ne 0) { throw "Failed to generate icon PNG" }
+
+uv run --project $SdkDir python -m wp2apps.icon $IconPng $IconWp2
+if ($LASTEXITCODE -ne 0) { throw "Failed to convert .wp2icon" }
+
+$env:WP2_ICON = $IconWp2
+
+if ($Sim) {
+    Write-Host "`n=== Building & launching desktop simulator ==="
+    Push-Location (Join-Path $SdkDir "sim")
+    try {
+        cargo build --release
+        if ($LASTEXITCODE -ne 0) { throw "Sim build failed" }
+    } finally { Pop-Location }
+
+    $SimLibDir = Join-Path $SdkDir "sim\target\release"
+    $env:RUSTFLAGS = "--cfg wp2_sim -L native=$SimLibDir -l dylib=wp2_sim"
+    $env:PATH = "$SimLibDir;$env:PATH"
+    Push-Location $WatchDir
+    try {
+        cargo run --target x86_64-pc-windows-msvc -p cmf-navigator
+    } finally { Pop-Location }
+    return
+}
+
+# 3. Cross-compile for CMF Watch Pro 2 (thumbv7em-none-eabi)
+Write-Host "`n=== 3. Cross-compiling for thumbv7em-none-eabi ==="
+Push-Location $WatchDir
+try {
+    cargo build --release -p cmf-navigator
+    if ($LASTEXITCODE -ne 0) { throw "ARM cross-compile failed" }
+} finally { Pop-Location }
+
+# 4. Extract raw binary via llvm-objcopy
+$Sysroot = (rustc --print sysroot).Trim()
+$Objcopy = Get-ChildItem -Path "$Sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin" -Filter "llvm-objcopy*" | Select-Object -First 1 -ExpandProperty FullName
+if (-not $Objcopy) { throw "llvm-objcopy not found. Run: rustup component add llvm-tools" }
+
+$ElfPath = Join-Path $TargetDir "thumbv7em-none-eabi\release\cmf-navigator"
+$BinPath = Join-Path $TargetDir "cmf-navigator.bin"
+$Wp2Path = Join-Path $TargetDir "cmf-navigator.wp2app"
+
+Write-Host "`n=== 4. Extracting raw binary ==="
+& $Objcopy -O binary --set-section-flags .data=alloc,load,contents $ElfPath $BinPath
+if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed" }
+$BinSize = (Get-Item $BinPath).Length
+Write-Host "Raw binary size: $BinSize / 131072 bytes ($([math]::Round($BinSize / 1310.72, 1))% of 128 KiB limit)"
+
+# 5. Pack .wp2app (version 0.1.0 -> (0 << 20) | (1 << 10) | 0 = 1024)
+Write-Host "`n=== 5. Packing cmf-navigator.wp2app ==="
+uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name cmf-navigator --version 1024 --output $Wp2Path
+if ($LASTEXITCODE -ne 0) { throw "wp2apps pack failed" }
+
+Write-Host "`n=== Package Verification ==="
+uv run --project $SdkDir wp2apps info $Wp2Path
+Write-Host "`nOutput: $Wp2Path"

@@ -1,0 +1,81 @@
+{
+  "scenario": "Hanoi Morning Commute (Mock Data)",
+  "source": "mock",
+  "steps": [
+    {
+      "type": "navigation_update",
+      "maneuver": "left",
+      "instruction": "Turn left onto Nguyen Trai",
+      "instruction_vi": "Rẽ trái vào Nguyễn Trãi",
+      "distance_meters": 200,
+      "street_name": "Nguyễn Trãi",
+      "destination": "Hồ Hoàn Kiếm",
+      "remaining_distance_meters": 3500,
+      "eta_seconds": 600,
+      "speed_limit": 50,
+      "next_traffic_light_distance": 120,
+      "next_road_sign": null,
+      "progress_pct": 25
+    },
+    {
+      "type": "navigation_update",
+      "maneuver": "straight",
+      "instruction": "Continue straight on Tây Sơn",
+      "instruction_vi": "Đi thẳng trên Tây Sơn",
+      "distance_meters": 850,
+      "street_name": "Tây Sơn",
+      "destination": "Hồ Hoàn Kiếm",
+      "remaining_distance_meters": 2800,
+      "eta_seconds": 480,
+      "speed_limit": 50,
+      "next_traffic_light_distance": 310,
+      "next_road_sign": "speed_camera",
+      "progress_pct": 42
+    },
+    {
+      "type": "navigation_update",
+      "maneuver": "right",
+      "instruction": "Turn right onto Nguyễn Lương Bằng",
+      "instruction_vi": "Rẽ phải vào Nguyễn Lương Bằng",
+      "distance_meters": 150,
+      "street_name": "Nguyễn Lương Bằng",
+      "destination": "Hồ Hoàn Kiếm",
+      "remaining_distance_meters": 1950,
+      "eta_seconds": 360,
+      "speed_limit": 40,
+      "next_traffic_light_distance": 90,
+      "next_road_sign": "school_zone",
+      "progress_pct": 60
+    },
+    {
+      "type": "navigation_update",
+      "maneuver": "roundabout",
+      "instruction": "Take the 2nd exit toward Đinh Tiên Hoàng",
+      "instruction_vi": "Vào vòng xoay ra lối thứ 2",
+      "distance_meters": 320,
+      "street_name": "Đinh Tiên Hoàng",
+      "destination": "Hồ Hoàn Kiếm",
+      "remaining_distance_meters": 650,
+      "eta_seconds": 140,
+      "speed_limit": 40,
+      "next_traffic_light_distance": null,
+      "next_road_sign": null,
+      "progress_pct": 85
+    },
+    {
+      "type": "navigation_update",
+      "maneuver": "arrive",
+      "instruction": "Arrive at Hồ Hoàn Kiếm",
+      "instruction_vi": "Đã đến Hồ Hoàn Kiếm",
+      "distance_meters": 0,
+      "street_name": "Đinh Tiên Hoàng",
+      "destination": "Hồ Hoàn Kiếm",
+      "remaining_distance_meters": 0,
+      "eta_seconds": 0,
+      "speed_limit": null,
+      "next_traffic_light_distance": null,
+      "next_road_sign": null,
+      "progress_pct": 100
+    }
+  ]
+}
