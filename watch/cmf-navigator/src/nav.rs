@@ -109,24 +109,18 @@ impl RoadSign {
 pub enum Screen {
     TurnByTurn,
     Overview,
-    Status,
 }
 
 impl Screen {
     pub const fn next(self) -> Self {
         match self {
             Self::TurnByTurn => Self::Overview,
-            Self::Overview => Self::Status,
-            Self::Status => Self::TurnByTurn,
+            Self::Overview => Self::TurnByTurn,
         }
     }
 
     pub const fn prev(self) -> Self {
-        match self {
-            Self::TurnByTurn => Self::Status,
-            Self::Overview => Self::TurnByTurn,
-            Self::Status => Self::Overview,
-        }
+        self.next()
     }
 }
 
@@ -354,24 +348,24 @@ pub fn format_distance(meters: u32, buf: &mut [u8; 16]) -> &str {
     core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
 
-/// Formats ETA seconds into `"10 ph"`, `"1g 15p"`, or `"<1 ph"`.
-pub fn format_eta_vi(seconds: u16, buf: &mut [u8; 16]) -> &str {
+/// Formats ETA seconds into `"10 phút"`, `"1g 15 phút"`, or `"<1 phút"`.
+pub fn format_eta_vi(seconds: u16, buf: &mut [u8; 24]) -> &str {
     let mut n = 0usize;
     let mins = (seconds as u32 + 30) / 60;
     if seconds == 0 {
-        n += write_bytes(b"0 ph", &mut buf[n..]);
+        n += write_bytes("0 phút".as_bytes(), &mut buf[n..]);
     } else if mins == 0 {
-        n += write_bytes(b"<1 ph", &mut buf[n..]);
+        n += write_bytes("<1 phút".as_bytes(), &mut buf[n..]);
     } else if mins < 60 {
         n += write_u32(mins, &mut buf[n..]);
-        n += write_bytes(b" ph", &mut buf[n..]);
+        n += write_bytes(" phút".as_bytes(), &mut buf[n..]);
     } else {
         let h = mins / 60;
         let m = mins % 60;
         n += write_u32(h, &mut buf[n..]);
         n += write_bytes(b"g ", &mut buf[n..]);
         n += write_u32(m, &mut buf[n..]);
-        n += write_bytes(b"p", &mut buf[n..]);
+        n += write_bytes(" phút".as_bytes(), &mut buf[n..]);
     }
     core::str::from_utf8(&buf[..n]).unwrap_or("")
 }
@@ -421,11 +415,11 @@ mod tests {
 
     #[test]
     fn format_eta_ranges() {
-        let mut b = [0u8; 16];
-        assert_eq!(format_eta_vi(0, &mut b), "0 ph");
-        assert_eq!(format_eta_vi(20, &mut b), "<1 ph");
-        assert_eq!(format_eta_vi(600, &mut b), "10 ph");
-        assert_eq!(format_eta_vi(4500, &mut b), "1g 15p");
+        let mut b = [0u8; 24];
+        assert_eq!(format_eta_vi(0, &mut b), "0 phút");
+        assert_eq!(format_eta_vi(20, &mut b), "<1 phút");
+        assert_eq!(format_eta_vi(600, &mut b), "10 phút");
+        assert_eq!(format_eta_vi(4500, &mut b), "1g 15 phút");
     }
 
     #[test]

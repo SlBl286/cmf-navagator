@@ -84,11 +84,16 @@ if ($Sim) {
     Write-Host "`n=== Building & launching desktop simulator ==="
     Push-Location (Join-Path $SdkDir "sim")
     try {
-        cargo build --release
+        cargo build --release --target x86_64-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw "Sim build failed" }
     } finally { Pop-Location }
 
-    $SimLibDir = Join-Path $SdkDir "sim\target\release"
+    $SimLibDir = Join-Path $SdkDir "sim\target\x86_64-pc-windows-msvc\release"
+    $DllLib = Join-Path $SimLibDir "wp2_sim.dll.lib"
+    $PlainLib = Join-Path $SimLibDir "wp2_sim.lib"
+    if ((Test-Path $DllLib) -and (-not (Test-Path $PlainLib))) {
+        Copy-Item $DllLib $PlainLib
+    }
     $env:RUSTFLAGS = "--cfg wp2_sim -L native=$SimLibDir -l dylib=wp2_sim"
     $env:PATH = "$SimLibDir;$env:PATH"
     Push-Location $WatchDir
@@ -123,6 +128,7 @@ Write-Host "Raw binary size: $BinSize / 131072 bytes ($([math]::Round($BinSize /
 
 # 5. Pack .wp2app (version 0.1.0 -> (0 << 20) | (1 << 10) | 0 = 1024)
 Write-Host "`n=== 5. Packing cmf-navigator.wp2app ==="
+if (Test-Path $Wp2Path) { Remove-Item $Wp2Path -Force }
 uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name cmf-navigator --version 1024 --output $Wp2Path
 if ($LASTEXITCODE -ne 0) { throw "wp2apps pack failed" }
 

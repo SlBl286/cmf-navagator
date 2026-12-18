@@ -13,6 +13,8 @@ mod proto;
 mod ui;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod vn_font;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod vn_font_data;
 
 #[cfg(not(any(target_os = "none", wp2_sim)))]
 fn main() {}
@@ -27,9 +29,14 @@ mod device {
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
+    cmf_wp2_app::app_features!(cmf_wp2_app::PAGE);
 
     /// Poll/sync cadence when awaiting live companion updates (ms).
     const SYNC_INTERVAL_MS: u32 = 3000;
+    /// Crown sensitivity: require 3 detents and 400 ms cooldown between page flips.
+    const CROWN_THRESHOLD: i32 = 3;
+    const CROWN_COOLDOWN_MS: u32 = 400;
+    const CROWN_RESET_MS: u32 = 600;
 
     // Keep NavigationState off the 8 KiB Zephyr thread stack.
     static mut STATE: NavState = NavState::new();
@@ -55,15 +62,22 @@ mod device {
     fn main(api: &'static Api) -> i32 {
         // SAFETY: Watch app runs on a single thread; this is the sole mutable reference.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-        state.load_mock(0);
+        // Start in clean idle state (waiting for live Google Maps navigation)
+        *state = NavState::new();
 
         let mut screen = Screen::TurnByTurn;
         let mut dirty = true;
         let mut last_sync_ms: Option<u32> = None;
         let mut screen_on = false;
         let mut rx_buf = [0u8; MSG_MAX];
+        let mut crown_acc: i32 = 0;
+        let mut last_crown_tick_ms: u32 = 0;
+        let mut last_crown_switch_ms: u32 = 0;
 
-        api.status_bar(false);
+        // Hide loader's 12h status bar so only our single 24h clock is shown.
+        // In `wp2_sim` the desktop simulator unconditionally overlays a 12h bar,
+        // so only draw our clock when the status bar is actually hidden on device.
+        let show_our_clock = !cfg!(wp2_sim) && (api.status_bar(false) == 0);
 
         loop {
             let now = api.now();
@@ -100,7 +114,11 @@ mod device {
             }
 
             if dirty {
-                let clock = api.time().map(|t| (t.hour, t.minute));
+                let clock = if show_our_clock {
+                    api.time().map(|t| (t.hour, t.minute))
+                } else {
+                    None
+                };
                 let mut surf = api;
                 let ctx = UiCtx { screen, clock };
                 ui::render(&mut surf, state, &ctx);
@@ -125,16 +143,29 @@ mod device {
                         dirty = true;
                     }
                     CROWN => {
-                        screen = if ev.delta >= 0 { screen.next() } else { screen.prev() };
-                        dirty = true;
+                        if state.active {
+                            let t = api.now();
+                            if t.wrapping_sub(last_crown_tick_ms) > CROWN_RESET_MS {
+                                crown_acc = 0;
+                            }
+                            last_crown_tick_ms = t;
+                            // Reset accumulator if rotation direction changed
+                            if (crown_acc > 0 && ev.delta < 0) || (crown_acc < 0 && ev.delta > 0) {
+                                crown_acc = 0;
+                            }
+                            crown_acc += ev.delta as i32;
+                            if crown_acc.abs() >= CROWN_THRESHOLD
+                                && t.wrapping_sub(last_crown_switch_ms) >= CROWN_COOLDOWN_MS
+                            {
+                                screen = if crown_acc >= 0 { screen.next() } else { screen.prev() };
+                                crown_acc = 0;
+                                last_crown_switch_ms = t;
+                                dirty = true;
+                            }
+                        }
                     }
                     TOUCH_DOWN => {
-                        // In mock demo mode, tapping advances through Hanoi mock navigation steps
-                        if !state.live_ble {
-                            state.next_mock();
-                            buzz(api, 350, 35);
-                            dirty = true;
-                        } else {
+                        if state.active {
                             screen = screen.next();
                             dirty = true;
                         }

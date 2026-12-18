@@ -1,0 +1,197 @@
+package com.cmfnavigator.companion.protocol
+
+/**
+ * Binary BLE navigation protocol (`CN` v1) over FMC K-Channel (`MSG_MAX = 128` bytes).
+ * Byte-for-byte compatible with `watch/cmf-navigator/src/proto.rs` and `nav.rs`.
+ */
+enum class Maneuver(val wireId: Int, val labelVi: String) {
+    NONE(0, "Chờ dẫn đường"),
+    STRAIGHT(1, "Đi thẳng"),
+    SLIGHT_LEFT(2, "Chếch trái"),
+    LEFT(3, "Rẽ trái"),
+    SHARP_LEFT(4, "Rẽ ngoặt trái"),
+    SLIGHT_RIGHT(5, "Chếch phải"),
+    RIGHT(6, "Rẽ phải"),
+    SHARP_RIGHT(7, "Rẽ ngoặt phải"),
+    UTURN_LEFT(8, "Quay đầu"),
+    UTURN_RIGHT(9, "Quay đầu"),
+    ROUNDABOUT(10, "Vào vòng xoay"),
+    KEEP_LEFT(11, "Đi làn trái"),
+    KEEP_RIGHT(12, "Đi làn phải"),
+    ARRIVE(13, "Đã đến nơi"),
+    OFF_ROUTE(14, "Lệch tuyến");
+
+    companion object {
+        fun fromWireId(id: Int): Maneuver = entries.firstOrNull { it.wireId == id } ?: NONE
+    }
+}
+
+enum class RoadSign(val wireId: Int, val labelVi: String) {
+    NONE(0, ""),
+    SPEED_CAMERA(1, "Camera phạt nguội"),
+    SCHOOL_ZONE(2, "Khu trường học"),
+    NO_ENTRY(3, "Đường cấm"),
+    NO_TURN_LEFT(4, "Cấm rẽ trái"),
+    NO_TURN_RIGHT(5, "Cấm rẽ phải"),
+    RAILWAY_CROSSING(6, "Đường sắt"),
+    MERGE(7, "Nhập làn");
+
+    companion object {
+        fun fromWireId(id: Int): RoadSign = entries.firstOrNull { it.wireId == id } ?: NONE
+    }
+}
+
+data class NavUpdate(
+    val active: Boolean = false,
+    val arrived: Boolean = false,
+    val offRoute: Boolean = false,
+    val maneuver: Maneuver = Maneuver.NONE,
+    val distanceMeters: Int = 0,
+    val remainingMeters: Int = 0,
+    val etaSeconds: Int? = null,
+    val speedLimitKmh: Int? = null,
+    val trafficLightMeters: Int? = null,
+    val roadSign: RoadSign = RoadSign.NONE,
+    val progressPct: Int? = null,
+    val currentSpeedKmh: Int? = null,
+    val streetName: String = "",
+    val destination: String = "",
+    val instructionVi: String = "",
+)
+
+sealed interface WatchMessage {
+    data class SyncReq(val supportsVnUnicode: Boolean) : WatchMessage
+    data object Unknown : WatchMessage
+}
+
+object NavProtocol {
+    const val MAGIC_0: Byte = 'C'.code.toByte()
+    const val MAGIC_1: Byte = 'N'.code.toByte()
+    const val VERSION: Byte = 1
+
+    const val MSG_NAV_STATE: Byte = 0x01
+    const val MSG_NAV_TEXT: Byte = 0x02
+    const val MSG_NAV_STOP: Byte = 0x03
+    const val MSG_SYNC_REQ: Byte = 0x81.toByte()
+
+    const val FLAG_ACTIVE: Int = 1 shl 0
+    const val FLAG_ARRIVED: Int = 1 shl 1
+    const val FLAG_OFF_ROUTE: Int = 1 shl 2
+    const val FLAG_HAS_ETA: Int = 1 shl 3
+    const val FLAG_HAS_SPEED_LIMIT: Int = 1 shl 4
+    const val FLAG_HAS_TRAFFIC_LIGHT: Int = 1 shl 5
+    const val FLAG_HAS_ROAD_SIGN: Int = 1 shl 6
+    const val FLAG_SNAPSHOT: Int = 1 shl 7
+
+    const val TEXT_STREET: Byte = 1
+    const val TEXT_DESTINATION: Byte = 2
+    const val TEXT_INSTRUCTION_VI: Byte = 3
+
+    const val ALERT_BUZZ_TURN: Int = 1 shl 0
+    const val ALERT_BUZZ_SPEED: Int = 1 shl 1
+
+    const val CAP_VN_UNICODE: Int = 1 shl 0
+
+    const val MAX_PACKET_BYTES: Int = 128
+    const val MAX_TEXT_UTF8_BYTES: Int = 96 // Matches watch `TEXT_BUF_LEN = 96` (and <= 122 wire limit)
+
+    fun encodeState(
+        update: NavUpdate,
+        seq: Int,
+        snapshot: Boolean = false,
+        buzzTurn: Boolean = false,
+        buzzSpeed: Boolean = false,
+    ): ByteArray {
+        var flags = 0
+        if (update.active) flags = flags or FLAG_ACTIVE
+        if (update.arrived) flags = flags or FLAG_ARRIVED
+        if (update.offRoute) flags = flags or FLAG_OFF_ROUTE
+        if (update.etaSeconds != null) flags = flags or FLAG_HAS_ETA
+        if (update.speedLimitKmh != null && update.speedLimitKmh > 0) flags = flags or FLAG_HAS_SPEED_LIMIT
+        if (update.trafficLightMeters != null) flags = flags or FLAG_HAS_TRAFFIC_LIGHT
+        if (update.roadSign != RoadSign.NONE) flags = flags or FLAG_HAS_ROAD_SIGN
+        if (snapshot) flags = flags or FLAG_SNAPSHOT
+
+        var alerts = 0
+        if (buzzTurn) alerts = alerts or ALERT_BUZZ_TURN
+        if (buzzSpeed) alerts = alerts or ALERT_BUZZ_SPEED
+
+        val distClamped = update.distanceMeters.coerceIn(0, 65535)
+        val rem10m = (update.remainingMeters.coerceAtLeast(0) / 10).coerceIn(0, 65535)
+        val etaClamped = (update.etaSeconds ?: 0).coerceIn(0, 65535)
+        val spdClamped = (update.speedLimitKmh ?: 0).coerceIn(0, 255)
+        val tlClamped = (update.trafficLightMeters ?: 0xFFFF).coerceIn(0, 0xFFFF)
+        val progress = update.progressPct?.coerceIn(0, 100) ?: 0xFF
+        val curSpeed = update.currentSpeedKmh?.coerceIn(0, 254) ?: 0xFF
+
+        return ByteArray(21).apply {
+            this[0] = MAGIC_0
+            this[1] = MAGIC_1
+            this[2] = VERSION
+            this[3] = MSG_NAV_STATE
+            this[4] = (seq and 0xFF).toByte()
+            this[5] = (flags and 0xFF).toByte()
+            this[6] = (update.maneuver.wireId and 0xFF).toByte()
+            this[7] = (update.roadSign.wireId and 0xFF).toByte()
+            putLe16(8, distClamped)
+            putLe16(10, rem10m)
+            putLe16(12, etaClamped)
+            this[14] = (spdClamped and 0xFF).toByte()
+            putLe16(15, tlClamped)
+            this[17] = (progress and 0xFF).toByte()
+            this[18] = (curSpeed and 0xFF).toByte()
+            this[19] = (alerts and 0xFF).toByte()
+            this[20] = 0
+        }
+    }
+
+    fun encodeText(seq: Int, textKind: Byte, text: String): ByteArray {
+        val utf8 = truncateUtf8(text, MAX_TEXT_UTF8_BYTES)
+        return ByteArray(6 + utf8.size).apply {
+            this[0] = MAGIC_0
+            this[1] = MAGIC_1
+            this[2] = VERSION
+            this[3] = MSG_NAV_TEXT
+            this[4] = (seq and 0xFF).toByte()
+            this[5] = textKind
+            utf8.copyInto(this, destinationOffset = 6)
+        }
+    }
+
+    fun encodeStop(arrived: Boolean): ByteArray = byteArrayOf(
+        MAGIC_0,
+        MAGIC_1,
+        VERSION,
+        MSG_NAV_STOP,
+        if (arrived) 1 else 0,
+    )
+
+    fun decodeWatchMessage(pkt: ByteArray): WatchMessage {
+        if (pkt.size < 5 || pkt[0] != MAGIC_0 || pkt[1] != MAGIC_1 || pkt[2] != VERSION) {
+            return WatchMessage.Unknown
+        }
+        return when (pkt[3]) {
+            MSG_SYNC_REQ -> WatchMessage.SyncReq(
+                supportsVnUnicode = (pkt[4].toInt() and CAP_VN_UNICODE) != 0
+            )
+            else -> WatchMessage.Unknown
+        }
+    }
+
+    /** Truncates a string to at most [maxBytes] UTF-8 bytes without splitting multi-byte code points. */
+    fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
+        val raw = text.toByteArray(Charsets.UTF_8)
+        if (raw.size <= maxBytes) return raw
+        var end = maxBytes
+        // Back up past UTF-8 continuation bytes (10xxxxxx)
+        while (end > 0 && (raw[end].toInt() and 0xC0) == 0x80) {
+            end--
+        }
+        return raw.copyOf(end)
+    }
+
+    private fun ByteArray.putLe16(offset: Int, value: Int) {
+        this[offset] = (value and 0xFF).toByte()
+        this[offset + 1] = ((value ushr 8) and 0xFF).toByte()
+    }
+}

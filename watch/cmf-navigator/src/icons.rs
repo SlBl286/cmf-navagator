@@ -2,15 +2,43 @@
 //! Drawn via `cmf_wp2_ui::draw` primitives (fixed-point, zero heap, tiny flash footprint).
 
 use crate::nav::{Maneuver, RoadSign};
-use crate::vn_font;
+use crate::vn_font::{self, FontSize};
 use cmf_wp2_ui::color::{BLACK, Rgb, WHITE};
 use cmf_wp2_ui::{Surface, draw};
 
 pub const CYAN: Rgb = Rgb(0, 212, 255);
+pub const CYAN_DARK: Rgb = Rgb(14, 58, 74);
 pub const AMBER: Rgb = Rgb(255, 190, 20);
 pub const RED: Rgb = Rgb(232, 48, 48);
 pub const GREEN: Rgb = Rgb(50, 220, 110);
 pub const DIM: Rgb = Rgb(120, 128, 138);
+
+/// Draws a sleek navigation compass + radar graphic for the idle (no active route) screen.
+pub fn draw_idle_compass<S: Surface>(surf: &mut S, cx: i32, cy: i32) {
+    // Subtle outer radar rings
+    draw::ring(surf, cx, cy, 86, 89, CYAN_DARK, BLACK);
+    draw::ring(surf, cx, cy, 58, 61, CYAN_DARK, BLACK);
+
+    // Inner dark circular badge
+    draw::disc(surf, cx, cy, 54, Rgb(12, 26, 36), BLACK);
+    draw::ring(surf, cx, cy, 52, 55, CYAN, BLACK);
+
+    // 4 cardinal compass ticks (N, E, S, W)
+    draw::line(surf, cx, cy - 86, cx, cy - 72, 4, CYAN, BLACK);
+    draw::line(surf, cx, cy + 72, cx, cy + 86, 4, DIM, BLACK);
+    draw::line(surf, cx - 86, cy, cx - 72, cy, 4, DIM, BLACK);
+    draw::line(surf, cx + 72, cy, cx + 86, cy, 4, DIM, BLACK);
+
+    // Bold navigation chevron pointing up-right / north inside the compass
+    draw::line(surf, cx, cy - 34, cx - 24, cy + 24, 7, CYAN, BLACK);
+    draw::line(surf, cx, cy - 34, cx + 24, cy + 24, 7, WHITE, BLACK);
+    draw::line(surf, cx - 24, cy + 24, cx, cy + 10, 6, CYAN, BLACK);
+    draw::line(surf, cx + 24, cy + 24, cx, cy + 10, 6, WHITE, BLACK);
+    draw::disc(surf, cx, cy - 34, 4, WHITE, BLACK);
+
+    // Small glowing destination satellite dot on the outer ring (top-right)
+    draw::disc(surf, cx + 62, cy - 62, 7, GREEN, BLACK);
+}
 
 /// Draws a large, high-contrast maneuver arrow centered at `(cx, cy)` with radius ~`r`.
 pub fn draw_maneuver<S: Surface>(surf: &mut S, cx: i32, cy: i32, r: i32, m: Maneuver) {
@@ -121,6 +149,21 @@ fn draw_arrowhead<S: Surface>(surf: &mut S, tip_x: i32, tip_y: i32, dx: i32, dy:
     draw::disc(surf, tip_x, tip_y, w / 2, fg, BLACK);
 }
 
+/// Draws a compact live GPS speed badge (dark pill with bold km/h number).
+pub fn draw_current_speed<S: Surface>(surf: &mut S, cx: i32, cy: i32, kmh: u8, limit: Option<u8>) {
+    let over = limit.is_some_and(|l| l > 0 && kmh > l);
+    let ring_col = if over { RED } else { CYAN_DARK };
+    let txt_col = if over { RED } else { WHITE };
+    let bg = Rgb(18, 22, 28);
+    draw::disc(surf, cx, cy, 34, ring_col, BLACK);
+    draw::disc(surf, cx, cy, 31, bg, ring_col);
+    let mut buf = [0u8; 8];
+    let n = crate::nav::write_u32(kmh as u32, &mut buf);
+    let txt = core::str::from_utf8(&buf[..n]).unwrap_or("");
+    vn_font::draw_centered(surf, cx, cy - 22, txt, FontSize::Medium, 56, txt_col, bg);
+    vn_font::draw_centered(surf, cx, cy + 8, "km/h", FontSize::Small, 56, DIM, bg);
+}
+
 /// Draws a standard Vietnamese speed limit sign (red ring, white interior, black digits).
 pub fn draw_speed_limit<S: Surface>(surf: &mut S, cx: i32, cy: i32, limit: u8) {
     draw::disc(surf, cx, cy, 34, RED, BLACK);
@@ -128,7 +171,7 @@ pub fn draw_speed_limit<S: Surface>(surf: &mut S, cx: i32, cy: i32, limit: u8) {
     let mut buf = [0u8; 10];
     let n = crate::nav::write_u32(limit as u32, &mut buf);
     let txt = core::str::from_utf8(&buf[..n]).unwrap_or("");
-    vn_font::draw_centered(surf, cx, cy - 10, txt, 3, 48, BLACK.rgb565());
+    vn_font::draw_centered(surf, cx, cy - 20, txt, FontSize::Medium, 48, BLACK, WHITE);
 }
 
 /// Draws a static traffic light location indicator (pill with signal housing + distance).
@@ -150,7 +193,7 @@ pub fn draw_traffic_light_pill<S: Surface>(surf: &mut S, cx: i32, cy: i32, dist_
 
     let mut buf = [0u8; 16];
     let txt = crate::nav::format_distance(dist_m as u32, &mut buf);
-    vn_font::draw_str(surf, ix + 16, cy - 7, txt, 2, WHITE.rgb565());
+    vn_font::draw_str(surf, ix + 16, cy - 15, txt, FontSize::Small, WHITE, bg);
 }
 
 /// Draws a compact warning badge when a road sign (e.g., speed camera, school zone) is ahead.
@@ -159,9 +202,9 @@ pub fn draw_road_sign_pill<S: Surface>(surf: &mut S, cx: i32, cy: i32, sign: Roa
         return;
     }
     let label = sign.label_vi();
-    let w = (vn_font::measure(label, 2) + 28).clamp(110, 260);
-    let h = 34;
+    let w = (vn_font::measure(label, FontSize::Small) + 28).clamp(110, 280);
+    let h = 36;
     let bg = Rgb(54, 34, 8);
-    draw::rrect(surf, cx - w / 2, cy - h / 2, w, h, 17, bg, BLACK);
-    vn_font::draw_centered(surf, cx, cy - 7, label, 2, w - 16, AMBER.rgb565());
+    draw::rrect(surf, cx - w / 2, cy - h / 2, w, h, 18, bg, BLACK);
+    vn_font::draw_centered(surf, cx, cy - 15, label, FontSize::Small, w - 16, AMBER, bg);
 }
