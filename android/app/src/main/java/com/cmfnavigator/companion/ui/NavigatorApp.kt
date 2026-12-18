@@ -20,12 +20,17 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -40,12 +45,16 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.cmfnavigator.companion.intelligence.LatLon
+import com.cmfnavigator.companion.intelligence.MapSettingsStore
+import com.cmfnavigator.companion.intelligence.MapStyle
 import com.cmfnavigator.companion.protocol.Maneuver
 import com.cmfnavigator.companion.protocol.NavUpdate
 import com.cmfnavigator.companion.protocol.RoadSign
 import com.cmfnavigator.companion.service.NavigationBus
 import com.cmfnavigator.companion.service.NavigationSyncService
 import com.cmfnavigator.companion.service.WatchConnectionState
+import com.cmfnavigator.companion.service.WatchSyncManager
 
 private val BgDark = Color(0xFF0B0F14)
 private val CardDark = Color(0xFF141B24)
@@ -122,7 +131,9 @@ fun NavigatorApp(
     onRequestLocationPermission: () -> Unit,
 ) {
     val ctx = LocalContext.current
+    LaunchedEffect(ctx) { MapSettingsStore.init(ctx) }
     val state by NavigationBus.state.collectAsState()
+    val mapSettings by MapSettingsStore.settings.collectAsState()
     var testStepIndex by remember { mutableIntStateOf(0) }
 
     // Re-evaluate permissions whenever Activity resumes
@@ -303,6 +314,22 @@ fun NavigatorApp(
                                 val step = HANOI_TEST_STEPS[testStepIndex % HANOI_TEST_STEPS.size]
                                 testStepIndex++
                                 NavigationBus.onNavigationUpdate(step)
+                                // Stream a Z15 Ho Guom (Hanoi) map tile + real blue route polyline along Dinh Tien Hoang -> Le Thai To
+                                val sampleRoute = listOf(
+                                    LatLon(21.0235, 105.8533), // Hang Bai
+                                    LatLon(21.0252, 105.8530), // Trang Tien / Dinh Tien Hoang (rider center)
+                                    LatLon(21.0274, 105.8535), // Dinh Tien Hoang (beside Ho Guom)
+                                    LatLon(21.0306, 105.8533), // Dong Kinh Nghia Thuc sq
+                                    LatLon(21.0315, 105.8515), // Hang Dao / Le Thai To
+                                )
+                                WatchSyncManager.sendPreviewMapTile(
+                                    lat = 21.0252,
+                                    lon = 105.8530,
+                                    bearingDeg = 5f,
+                                    routePolyline = sampleRoute,
+                                    maneuver = step.maneuver,
+                                    distanceMeters = step.distanceMeters,
+                                )
                             },
                             modifier = Modifier.weight(1f),
                         ) {
@@ -318,7 +345,102 @@ fun NavigatorApp(
                     }
                 }
 
-                // 4. Diagnostics log
+                // 4. Watch MapView settings
+                SectionCard(title = "Cài đặt bản đồ gửi lên đồng hồ") {
+                    SettingSwitchRow(
+                        label = "Gửi bản đồ lên Watch (MapView)",
+                        checked = mapSettings.enabled,
+                        onCheckedChange = { v ->
+                            MapSettingsStore.update(ctx) { it.copy(enabled = v) }
+                        },
+                    )
+
+                    if (mapSettings.enabled) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Độ phóng bản đồ",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                14 to "Z14 Rộng",
+                                15 to "Z15 Vừa",
+                                16 to "Z16 Gần",
+                            ).forEach { (z, label) ->
+                                OptionChip(
+                                    label = label,
+                                    selected = mapSettings.zoom == z,
+                                    onClick = {
+                                        MapSettingsStore.update(ctx) { it.copy(zoom = z) }
+                                    },
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Tần suất cập nhật bản đồ",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(2, 4, 6, 10).forEach { sec ->
+                                OptionChip(
+                                    label = "${sec}s",
+                                    selected = mapSettings.refreshIntervalSec == sec,
+                                    onClick = {
+                                        MapSettingsStore.update(ctx) { it.copy(refreshIntervalSec = sec) }
+                                    },
+                                )
+                            }
+                        }
+
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = "Kiểu màu bản đồ",
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8),
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OptionChip(
+                                label = "Tối (Google)",
+                                selected = mapSettings.style == MapStyle.NIGHT,
+                                onClick = {
+                                    MapSettingsStore.update(ctx) { it.copy(style = MapStyle.NIGHT) }
+                                },
+                            )
+                            OptionChip(
+                                label = "Đi nắng (Rõ)",
+                                selected = mapSettings.style == MapStyle.HIGH_CONTRAST,
+                                onClick = {
+                                    MapSettingsStore.update(ctx) { it.copy(style = MapStyle.HIGH_CONTRAST) }
+                                },
+                            )
+                        }
+
+                        Spacer(Modifier.height(8.dp))
+                        SettingSwitchRow(
+                            label = "Xoay theo hướng đi (Heading-up)",
+                            checked = mapSettings.headingUp,
+                            onCheckedChange = { v ->
+                                MapSettingsStore.update(ctx) { it.copy(headingUp = v) }
+                            },
+                        )
+                        SettingSwitchRow(
+                            label = "Hiện vạch xanh lộ trình",
+                            checked = mapSettings.showRouteLine,
+                            onCheckedChange = { v ->
+                                MapSettingsStore.update(ctx) { it.copy(showRouteLine = v) }
+                            },
+                        )
+                    }
+                }
+
+                // 5. Diagnostics log
                 SectionCard(title = "Nhật ký BLE & Parser") {
                     if (state.logs.isEmpty()) {
                         Text(
@@ -408,3 +530,49 @@ private fun PermissionRow(
 
 private fun formatDistance(meters: Int): String =
     if (meters >= 1000) "%.1f km".format(meters / 1000.0) else "$meters m"
+
+@Composable
+private fun SettingSwitchRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            modifier = Modifier.weight(1f),
+            fontSize = 14.sp,
+            color = Color.White,
+        )
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color(0xFF00141A),
+                checkedTrackColor = CyanAccent,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun OptionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = { Text(label, fontSize = 12.sp) },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = CyanAccent,
+            selectedLabelColor = Color(0xFF00141A),
+            containerColor = Color(0xFF1E293B),
+            labelColor = Color(0xFFCBD5E1),
+        ),
+    )
+}

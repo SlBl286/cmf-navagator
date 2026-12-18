@@ -12,8 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 REPO_ROOT = Path(__file__).resolve().parent.parent
 OUT_FILE = REPO_ROOT / "watch" / "cmf-navigator" / "src" / "vn_font_data.rs"
 
-# All ASCII printable chars (0x20..=0x7E) + all 134 Vietnamese precomposed chars + middle dot + ellipsis
-ASCII_CHARS = [chr(c) for c in range(0x20, 0x7F)]
+# Keep only characters actually needed for navigation UI (saves ~10 KiB of flash)
+BASE_CHARS = list(" !\"'()+,-./0123456789:%?ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 VN_CHARS = list(
     "ÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝàáâãèéêìíòóôõùúý"
     "ĂăĐđĨĩŨũƠơƯư"
@@ -25,7 +25,7 @@ VN_CHARS = list(
     "ỲỳỴỵỶỷỸỹ"
     "·–—"
 )
-FULL_CHARSET = sorted(set(ASCII_CHARS + VN_CHARS), key=ord)
+FULL_CHARSET = sorted(set(BASE_CHARS + VN_CHARS), key=ord)
 HUGE_CHARSET = sorted(set(list("0123456789., kmĐãđến:-")), key=ord)
 
 
@@ -51,7 +51,6 @@ def rasterize_font(font_path: str, size_px: int, charset: list[str], name: str) 
             glyph_entries.append((code, 0, 0, 0, 0, advance, 0))
             continue
 
-        # Render onto an oversized canvas so Vietnamese stacked diacritics never clip
         pad = max(12, size_px // 2)
         cw = max(size_px * 3, advance + pad * 2)
         ch_h = line_height + pad * 2
@@ -70,13 +69,12 @@ def rasterize_font(font_path: str, size_px: int, charset: list[str], name: str) 
         x_off = x0 - pad
         y_off = y0 - pad
 
-        # Quantize 8-bit alpha to 2-bit (0..3) and pack 4 pixels per byte (MSB first)
         offset = len(bitmap_bytes)
+        assert offset <= 0xFFFF, f"{name} bitmap exceeded 64 KiB"
         cropped = img.crop((x0, y0, x1, y1))
-        px = list(cropped.getdata())
+        px = list(cropped.get_flattened_data() if hasattr(cropped, "get_flattened_data") else cropped.getdata())
         packed = bytearray((len(px) + 3) // 4)
         for i, v in enumerate(px):
-            # Slight gamma boost so thin strokes stay crisp on OLED
             if v < 48:
                 q = 0
             elif v < 116:
@@ -91,7 +89,6 @@ def rasterize_font(font_path: str, size_px: int, charset: list[str], name: str) 
         glyph_entries.append((code, offset, w, h, x_off, advance, y_off))
 
     lines: list[str] = []
-    lines.append(f"pub const {name}_LINE_H: i32 = {line_height};")
     lines.append(f"pub const {name}_GLYPHS: &[Glyph] = &[")
     for code, offset, w, h, x_off, adv, y_off in glyph_entries:
         lines.append(
@@ -104,8 +101,8 @@ def rasterize_font(font_path: str, size_px: int, charset: list[str], name: str) 
         lines.append(f"    {chunk},")
     lines.append("];")
 
-    total_bytes = len(bitmap_bytes) + len(glyph_entries) * 12
-    print(f"{name}: {len(glyph_entries)} glyphs, bitmap={len(bitmap_bytes)} B, total~{total_bytes} B (line_h={line_height})")
+    total_bytes = len(bitmap_bytes) + len(glyph_entries) * 8
+    print(f"{name}: {len(glyph_entries)} glyphs, bitmap={len(bitmap_bytes)} B, total~{total_bytes} B")
     return "\n".join(lines), total_bytes
 
 
@@ -120,7 +117,6 @@ def main() -> None:
         r"C:\Windows\Fonts\seguisb.ttf",
         r"C:\Windows\Fonts\arialbd.ttf",
     ])
-    print(f"Using regular={regular}, bold={bold}")
 
     small_rs, sz1 = rasterize_font(regular, 22, FULL_CHARSET, "SMALL")
     med_rs, sz2 = rasterize_font(bold, 30, FULL_CHARSET, "MEDIUM")
@@ -132,7 +128,7 @@ def main() -> None:
 #[derive(Clone, Copy)]
 pub struct Glyph {{
     pub code: u16,
-    pub offset: u32,
+    pub offset: u16,
     pub w: u8,
     pub h: u8,
     pub x_off: i8,

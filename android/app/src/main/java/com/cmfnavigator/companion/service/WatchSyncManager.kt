@@ -1,10 +1,17 @@
 package com.cmfnavigator.companion.service
 
 import android.content.Context
+import com.cmfnavigator.companion.intelligence.LatLon
+import com.cmfnavigator.companion.intelligence.MapSettingsStore
+import com.cmfnavigator.companion.intelligence.MapTileRenderer
+import com.cmfnavigator.companion.intelligence.OsmOverpassProvider
+import com.cmfnavigator.companion.intelligence.RoadIntelSnapshot
+import com.cmfnavigator.companion.intelligence.RouteProvider
 import com.cmfnavigator.companion.navigation.NavNotificationListener
 import com.cmfnavigator.companion.protocol.Maneuver
 import com.cmfnavigator.companion.protocol.NavProtocol
 import com.cmfnavigator.companion.protocol.NavUpdate
+import com.cmfnavigator.companion.protocol.RoadSign
 import com.cmfnavigator.companion.protocol.WatchMessage
 import com.cmfnavigator.companion.transport.BleLink
 import com.cmfnavigator.companion.transport.KSession
@@ -37,17 +44,30 @@ object WatchSyncManager {
     private var link: BleLink? = null
     private var session: KSession? = null
     private var speedTracker: GpsSpeedTracker? = null
+    private val osmProvider = OsmOverpassProvider()
+    private val mapTileRenderer = MapTileRenderer()
+    @Volatile private var lastRoadIntel: RoadIntelSnapshot = RoadIntelSnapshot()
+    @Volatile private var activeRoutePolyline: List<LatLon> = emptyList()
+    @Volatile private var lastLat: Double? = null
+    @Volatile private var lastLon: Double? = null
+    @Volatile private var lastBearing: Float = 0f
+    @Volatile private var lastSpeedBuzzAtMs: Long = 0L
     private var connectJob: Job? = null
     private var rxJob: Job? = null
     private var navCollectorJob: Job? = null
     private var autoStopJob: Job? = null
+    private var mapTileJob: Job? = null
     @Volatile private var autoStarted = false
 
     private var seq = 0
+    private var mapTileFrameId = 0
     private var lastSentStreet = ""
     private var lastSentDest = ""
     private var lastSentInstr = ""
     private var lastManeuver: Maneuver? = null
+    private var lastSentEnriched: NavUpdate? = null
+    private var lastMapSentAtMs: Long = 0L
+    private var lastTileSentAtMs: Long = 0L
 
     fun setNotificationCallback(cb: ((String) -> Unit)?) {
         onStatusChanged = cb
@@ -55,6 +75,7 @@ object WatchSyncManager {
 
     fun start(context: Context, isAuto: Boolean) {
         appContext = context.applicationContext
+        MapSettingsStore.init(context.applicationContext)
         autoStopJob?.cancel()
         if (!isAuto) {
             autoStarted = false
@@ -68,16 +89,145 @@ object WatchSyncManager {
 
     private fun startSpeedTrackerIfNeeded(ctx: Context) {
         if (speedTracker == null) {
-            speedTracker = GpsSpeedTracker(ctx) { kmh ->
-                val cur = NavigationBus.state.value.currentNav ?: return@GpsSpeedTracker
-                if (cur.active && !cur.arrived) {
-                    scope.launch {
-                        sendUpdate(cur.copy(currentSpeedKmh = kmh), snapshot = false)
+            speedTracker = GpsSpeedTracker(ctx) { fix ->
+                lastLat = fix.lat
+                lastLon = fix.lon
+                fix.bearingDeg?.let { lastBearing = it }
+                scope.launch {
+                    val intel = osmProvider.evaluate(fix.lat, fix.lon, fix.bearingDeg)
+                    lastRoadIntel = intel
+                    val cur = NavigationBus.state.value.currentNav ?: return@launch
+                    if (cur.active && !cur.arrived) {
+                        sendUpdate(
+                            cur.copy(
+                                currentSpeedKmh = fix.speedKmh,
+                                speedLimitKmh = cur.speedLimitKmh ?: intel.speedLimitKmh,
+                                trafficLightMeters = cur.trafficLightMeters ?: intel.trafficLightMeters,
+                                roadSign = if (cur.roadSign != RoadSign.NONE) cur.roadSign else intel.roadSign,
+                            ),
+                            snapshot = false,
+                        )
+                        sendMapVectorsIfDue(fix.lat, fix.lon, fix.bearingDeg)
+                        sendMapTileIfDue(
+                            lat = fix.lat,
+                            lon = fix.lon,
+                            bearingDeg = fix.bearingDeg ?: lastBearing,
+                            routePolyline = activeRoutePolyline,
+                            maneuver = cur.maneuver,
+                            distanceMeters = cur.distanceMeters,
+                            force = false,
+                        )
                     }
                 }
             }
         }
         speedTracker?.start()
+    }
+
+    private suspend fun sendMapVectorsIfDue(lat: Double, lon: Double, bearingDeg: Float?) {
+        val s = session ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastMapSentAtMs < 2000L) return
+        val segs = osmProvider.extractMapSegments(lat, lon, bearingDeg, radiusMeters = 250.0, maxSegs = 24)
+        if (segs.isEmpty()) return
+        lastMapSentAtMs = now
+        sendMutex.withLock {
+            runCatching {
+                s.send(NavProtocol.encodeMapVectors(seq, 250, segs))
+                NavigationBus.recordTx(seq)
+            }
+        }
+    }
+
+    fun setRouteDestination(rawQuery: String) {
+        scope.launch {
+            val fromLat = lastLat ?: 21.0252
+            val fromLon = lastLon ?: 105.8530
+            NavigationBus.log("Tìm tuyến OSRM: ${rawQuery.take(40)}...")
+            val plan = RouteProvider.fetchRouteToQuery(fromLat, fromLon, rawQuery)
+            if (plan == null) {
+                NavigationBus.log("Không tìm được tuyến đường cho \"$rawQuery\"")
+                return@launch
+            }
+            activeRoutePolyline = plan.polyline
+            NavigationBus.log(
+                "Đã tải tuyến → ${plan.destinationLabel} (${plan.polyline.size} điểm, ${plan.distanceMeters / 1000.0}km)"
+            )
+            val cur = NavigationBus.state.value.currentNav
+            sendMapTileIfDue(
+                lat = fromLat,
+                lon = fromLon,
+                bearingDeg = lastBearing,
+                routePolyline = plan.polyline,
+                maneuver = cur?.maneuver ?: Maneuver.STRAIGHT,
+                distanceMeters = cur?.distanceMeters ?: 100,
+                force = true,
+            )
+        }
+    }
+
+    fun sendPreviewMapTile(
+        lat: Double,
+        lon: Double,
+        bearingDeg: Float,
+        routePolyline: List<LatLon> = emptyList(),
+        maneuver: Maneuver = Maneuver.LEFT,
+        distanceMeters: Int = 180,
+    ) {
+        scope.launch {
+            osmProvider.evaluate(lat, lon, bearingDeg)
+            sendMapTileIfDue(lat, lon, bearingDeg, routePolyline, maneuver, distanceMeters, force = true)
+        }
+    }
+
+    private fun sendMapTileIfDue(
+        lat: Double,
+        lon: Double,
+        bearingDeg: Float,
+        routePolyline: List<LatLon>,
+        maneuver: Maneuver,
+        distanceMeters: Int,
+        force: Boolean,
+    ) {
+        val s = session ?: return
+        val cfg = MapSettingsStore.settings.value
+        if (!cfg.enabled) return
+        val now = System.currentTimeMillis()
+        val intervalMs = cfg.refreshIntervalSec * 1000L
+        if (!force && now - lastTileSentAtMs < intervalMs) return
+        if (mapTileJob?.isActive == true) return
+        lastTileSentAtMs = now
+        mapTileJob = scope.launch {
+                val rle = mapTileRenderer.renderTileRle(
+                lat = lat,
+                lon = lon,
+                bearingDeg = if (cfg.headingUp) bearingDeg else 0f,
+                routePolyline = routePolyline,
+                maneuver = maneuver,
+                distanceMeters = distanceMeters,
+                zoom = cfg.zoom,
+                style = cfg.style,
+                showRouteLine = cfg.showRouteLine,
+                styledRoads = osmProvider.getCachedStyledRoads(),
+            ) ?: return@launch
+            mapTileFrameId = (mapTileFrameId + 1) and 0xFF
+            val frameId = mapTileFrameId
+            val chunks = NavProtocol.encodeMapTileChunks(frameId, rle)
+            if (chunks.isEmpty()) return@launch
+            for (pkt in chunks) {
+                if (session !== s) return@launch
+                val ok = sendMutex.withLock {
+                    runCatching {
+                        s.send(pkt)
+                        NavigationBus.recordTx(seq)
+                        true
+                    }.getOrDefault(false)
+                }
+                if (!ok) return@launch
+                delay(15)
+            }
+            NavigationBus.log("TX MAP_TILE #$frameId Z${cfg.zoom} (${rle.size}B / ${chunks.size} pkts)")
+        }
     }
 
     fun syncNow() {
@@ -229,17 +379,31 @@ object WatchSyncManager {
 
     private suspend fun sendUpdate(update: NavUpdate, snapshot: Boolean) {
         val s = session ?: return
-        val enriched = if (update.currentSpeedKmh == null) {
-            update.copy(currentSpeedKmh = speedTracker?.currentSpeedKmh)
-        } else {
-            update
-        }
+        val intel = lastRoadIntel
+        val enriched = update.copy(
+            currentSpeedKmh = update.currentSpeedKmh ?: speedTracker?.currentSpeedKmh,
+            speedLimitKmh = update.speedLimitKmh ?: intel.speedLimitKmh,
+            trafficLightMeters = update.trafficLightMeters ?: intel.trafficLightMeters,
+            roadSign = if (update.roadSign != RoadSign.NONE) update.roadSign else intel.roadSign,
+        )
         sendMutex.withLock {
+            if (!snapshot && enriched == lastSentEnriched) {
+                return
+            }
+            lastSentEnriched = enriched
             try {
                 val buzzTurn = !snapshot &&
                     enriched.maneuver != Maneuver.NONE &&
                     enriched.maneuver != lastManeuver
                 lastManeuver = enriched.maneuver
+
+                val now = System.currentTimeMillis()
+                val overSpeed = enriched.currentSpeedKmh != null &&
+                    enriched.speedLimitKmh != null &&
+                    enriched.speedLimitKmh > 0 &&
+                    enriched.currentSpeedKmh > enriched.speedLimitKmh + 3
+                val buzzSpeed = overSpeed && (now - lastSpeedBuzzAtMs >= 15_000L)
+                if (buzzSpeed) lastSpeedBuzzAtMs = now
 
                 val stateSeq = nextSeq()
 
@@ -264,14 +428,16 @@ object WatchSyncManager {
                     seq = stateSeq,
                     snapshot = snapshot,
                     buzzTurn = buzzTurn,
-                    buzzSpeed = false,
+                    buzzSpeed = buzzSpeed,
                 )
                 s.send(statePkt)
                 NavigationBus.recordTx(stateSeq)
                 val spdStr = enriched.currentSpeedKmh?.let { " ${it}km/h" }.orEmpty()
+                val limStr = enriched.speedLimitKmh?.let { " [lim:$it]" }.orEmpty()
+                val tlStr = enriched.trafficLightMeters?.let { " [TL:${it}m]" }.orEmpty()
                 NavigationBus.log(
-                    "TX #$stateSeq ${enriched.maneuver.name} ${enriched.distanceMeters}m$spdStr" +
-                        (if (buzzTurn) " [BUZZ]" else "") +
+                    "TX #$stateSeq ${enriched.maneuver.name} ${enriched.distanceMeters}m$spdStr$limStr$tlStr" +
+                        (if (buzzSpeed) " [OVERSPEED]" else if (buzzTurn) " [BUZZ]" else "") +
                         " (${enriched.streetName})"
                 )
             } catch (e: WireError.NoApp) {
@@ -283,6 +449,30 @@ object WatchSyncManager {
                     WatchConnectionState.DISCONNECTED,
                     "Lỗi gửi BLE — đang tự kết nối lại...",
                 )
+            }
+        }
+
+        // Trigger map tile refresh on Google Maps updates too (works even indoors via Fused/Network location)
+        if (enriched.active && !enriched.arrived) {
+            val fix = speedTracker?.lastFix ?: speedTracker?.refreshLastKnownLocation()
+            val lat = lastLat ?: fix?.lat
+            val lon = lastLon ?: fix?.lon
+            if (lat != null && lon != null) {
+                lastLat = lat
+                lastLon = lon
+                val bearing = fix?.bearingDeg ?: lastBearing
+                scope.launch {
+                    osmProvider.evaluate(lat, lon, bearing)
+                    sendMapTileIfDue(
+                        lat = lat,
+                        lon = lon,
+                        bearingDeg = bearing,
+                        routePolyline = activeRoutePolyline,
+                        maneuver = enriched.maneuver,
+                        distanceMeters = enriched.distanceMeters,
+                        force = snapshot,
+                    )
+                }
             }
         }
     }
@@ -311,9 +501,15 @@ object WatchSyncManager {
         lastSentDest = ""
         lastSentInstr = ""
         lastManeuver = null
+        lastSentEnriched = null
+        lastMapSentAtMs = 0L
+        lastTileSentAtMs = 0L
+        activeRoutePolyline = emptyList()
     }
 
     private fun disconnectLink() {
+        mapTileJob?.cancel()
+        mapTileJob = null
         rxJob?.cancel()
         rxJob = null
         session = null

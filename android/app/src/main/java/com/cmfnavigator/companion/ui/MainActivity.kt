@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.core.content.ContextCompat
 import com.cmfnavigator.companion.navigation.NavNotificationListener
 import com.cmfnavigator.companion.service.NavigationBus
+import com.cmfnavigator.companion.service.WatchSyncManager
 
 class MainActivity : ComponentActivity() {
 
@@ -30,6 +31,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleShareIntent(intent)
         setContent {
             NavigatorApp(
                 refreshTick = refreshTick.intValue,
@@ -44,6 +46,22 @@ class MainActivity : ComponentActivity() {
                 onRequestBatteryExemption = ::requestBatteryExemption,
                 onRequestLocationPermission = ::requestLocationPermission,
             )
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    private fun handleShareIntent(intent: Intent?) {
+        val text = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.dataString
+            else -> null
+        }?.trim()
+        if (!text.isNullOrEmpty()) {
+            WatchSyncManager.setRouteDestination(text)
         }
     }
 

@@ -41,6 +41,13 @@ enum class RoadSign(val wireId: Int, val labelVi: String) {
     }
 }
 
+data class MapSegment(
+    val x0: Int,
+    val y0: Int,
+    val x1: Int,
+    val y1: Int,
+)
+
 data class NavUpdate(
     val active: Boolean = false,
     val arrived: Boolean = false,
@@ -72,7 +79,12 @@ object NavProtocol {
     const val MSG_NAV_STATE: Byte = 0x01
     const val MSG_NAV_TEXT: Byte = 0x02
     const val MSG_NAV_STOP: Byte = 0x03
+    const val MSG_MAP_VECTORS: Byte = 0x04
+    const val MSG_MAP_TILE: Byte = 0x05
     const val MSG_SYNC_REQ: Byte = 0x81.toByte()
+
+    const val MAP_TILE_CHUNK_PAYLOAD: Int = 118
+    const val MAP_TILE_MAX_RLE_BYTES: Int = 4096
 
     const val FLAG_ACTIVE: Int = 1 shl 0
     const val FLAG_ARRIVED: Int = 1 shl 1
@@ -165,6 +177,68 @@ object NavProtocol {
         MSG_NAV_STOP,
         if (arrived) 1 else 0,
     )
+
+    fun encodeMapVectors(
+        seq: Int,
+        radiusMeters: Int,
+        segments: List<MapSegment>,
+    ): ByteArray {
+        val count = segments.size.coerceAtMost(24)
+        val radius10m = (radiusMeters / 10).coerceIn(5, 255)
+        return ByteArray(8 + count * 4).apply {
+            this[0] = MAGIC_0
+            this[1] = MAGIC_1
+            this[2] = VERSION
+            this[3] = MSG_MAP_VECTORS
+            this[4] = (seq and 0xFF).toByte()
+            this[5] = 0
+            this[6] = radius10m.toByte()
+            this[7] = count.toByte()
+            for (i in 0 until count) {
+                val seg = segments[i]
+                val off = 8 + i * 4
+                this[off] = seg.x0.coerceIn(-100, 100).toByte()
+                this[off + 1] = seg.y0.coerceIn(-100, 100).toByte()
+                this[off + 2] = seg.x1.coerceIn(-100, 100).toByte()
+                this[off + 3] = seg.y1.coerceIn(-100, 100).toByte()
+            }
+        }
+    }
+
+    /**
+     * Splits an RLE-compressed 152x152 16-color map frame into <=128-byte K-channel chunks.
+     * Header (10 bytes): `CN`, v1, MSG_MAP_TILE(0x05), frameId, chunkIdx, totalChunks, flags, totalLen(u16 LE).
+     */
+    fun encodeMapTileChunks(
+        frameId: Int,
+        rleBytes: ByteArray,
+        scale: Int = 3,
+    ): List<ByteArray> {
+        if (rleBytes.isEmpty() || rleBytes.size > MAP_TILE_MAX_RLE_BYTES) return emptyList()
+        val totalChunks = (rleBytes.size + MAP_TILE_CHUNK_PAYLOAD - 1) / MAP_TILE_CHUNK_PAYLOAD
+        val result = ArrayList<ByteArray>(totalChunks)
+        for (idx in 0 until totalChunks) {
+            val start = idx * MAP_TILE_CHUNK_PAYLOAD
+            val end = (start + MAP_TILE_CHUNK_PAYLOAD).coerceAtMost(rleBytes.size)
+            val chunkLen = end - start
+            val isLast = idx == totalChunks - 1
+            val flags = ((scale and 0x0F) shl 4) or (if (isLast) 1 else 0)
+            val pkt = ByteArray(10 + chunkLen).apply {
+                this[0] = MAGIC_0
+                this[1] = MAGIC_1
+                this[2] = VERSION
+                this[3] = MSG_MAP_TILE
+                this[4] = (frameId and 0xFF).toByte()
+                this[5] = (idx and 0xFF).toByte()
+                this[6] = (totalChunks and 0xFF).toByte()
+                this[7] = flags.toByte()
+                putLe16(8, rleBytes.size)
+                rleBytes.copyInto(this, destinationOffset = 10, startIndex = start, endIndex = end)
+            }
+            result.add(pkt)
+        }
+        return result
+    }
 
     fun decodeWatchMessage(pkt: ByteArray): WatchMessage {
         if (pkt.size < 5 || pkt[0] != MAGIC_0 || pkt[1] != MAGIC_1 || pkt[2] != VERSION) {

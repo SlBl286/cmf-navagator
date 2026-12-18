@@ -9,6 +9,6 @@ cmf-wp2-ui = { path = ".sdk/cmf-watch-sdk/sdk/cmf-wp2-ui" }
 
 [profile.release]
 panic = "abort"
-opt-level = "s"
+opt-level = "z"
 lto = true
 codegen-units = 1

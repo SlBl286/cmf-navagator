@@ -85,4 +85,20 @@ class NavProtocolTest {
         assertEquals(WatchMessage.Unknown, NavProtocol.decodeWatchMessage("R1Q\u0001\u0001".toByteArray()))
         assertEquals(WatchMessage.Unknown, NavProtocol.decodeWatchMessage(byteArrayOf('C'.code.toByte(), 'N'.code.toByte(), 2, 0x81.toByte(), 1)))
     }
+
+    @Test
+    fun `encodeMapVectors packs segments under 128 bytes`() {
+        val segs = listOf(
+            MapSegment(-50, 0, 50, 0),
+            MapSegment(0, -80, 0, 80),
+        )
+        val pkt = NavProtocol.encodeMapVectors(seq = 1, radiusMeters = 250, segments = segs)
+        val expected = byteArrayOf(
+            'C'.code.toByte(), 'N'.code.toByte(), 1, 0x04,
+            1, 0, 25, 2,
+            (-50).toByte(), 0, 50, 0,
+            0, (-80).toByte(), 0, 80,
+        )
+        assertArrayEquals(expected, pkt)
+    }
 }

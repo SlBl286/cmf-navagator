@@ -6,6 +6,8 @@
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod icons;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
+mod map_tile;
+#[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod nav;
 #[cfg_attr(not(any(target_os = "none", wp2_sim)), allow(dead_code))]
 mod proto;
@@ -62,8 +64,8 @@ mod device {
     fn main(api: &'static Api) -> i32 {
         // SAFETY: Watch app runs on a single thread; this is the sole mutable reference.
         let state = unsafe { &mut *core::ptr::addr_of_mut!(STATE) };
-        // Start in clean idle state (waiting for live Google Maps navigation)
-        *state = NavState::new();
+        // Start in clean idle state (in-place reset — never put ~8.7 KiB NavState on the 8 KiB stack!)
+        state.reset();
 
         let mut screen = Screen::TurnByTurn;
         let mut dirty = true;
@@ -73,6 +75,7 @@ mod device {
         let mut crown_acc: i32 = 0;
         let mut last_crown_tick_ms: u32 = 0;
         let mut last_crown_switch_ms: u32 = 0;
+        let mut last_clock_hm: Option<(u8, u8)> = None;
 
         // Hide loader's 12h status bar so only our single 24h clock is shown.
         // In `wp2_sim` the desktop simulator unconditionally overlays a 12h bar,
@@ -113,14 +116,20 @@ mod device {
                 api.keep_screen_on(want_on);
             }
 
+            // Refresh 24h clock automatically when the minute ticks over
+            let cur_hm = if show_our_clock {
+                api.time().map(|t| (t.hour, t.minute))
+            } else {
+                None
+            };
+            if cur_hm != last_clock_hm {
+                last_clock_hm = cur_hm;
+                dirty = true;
+            }
+
             if dirty {
-                let clock = if show_our_clock {
-                    api.time().map(|t| (t.hour, t.minute))
-                } else {
-                    None
-                };
                 let mut surf = api;
-                let ctx = UiCtx { screen, clock };
+                let ctx = UiCtx { screen, clock: cur_hm };
                 ui::render(&mut surf, state, &ctx);
                 api.show();
                 dirty = false;

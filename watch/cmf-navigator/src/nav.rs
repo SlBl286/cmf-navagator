@@ -2,6 +2,7 @@
 //! Pure `no_std` so the same types run on the CMF Watch Pro 2 and in host unit tests.
 
 pub const TEXT_BUF_LEN: usize = 96;
+use crate::map_tile::MapTile;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -105,22 +106,42 @@ impl RoadSign {
     }
 }
 
+pub const MAX_MAP_SEGS: usize = 24;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MapSeg {
+    pub x0: i8,
+    pub y0: i8,
+    pub x1: i8,
+    pub y1: i8,
+}
+
+impl MapSeg {
+    pub const ZERO: Self = Self { x0: 0, y0: 0, x1: 0, y1: 0 };
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
     TurnByTurn,
+    Map,
     Overview,
 }
 
 impl Screen {
     pub const fn next(self) -> Self {
         match self {
-            Self::TurnByTurn => Self::Overview,
+            Self::TurnByTurn => Self::Map,
+            Self::Map => Self::Overview,
             Self::Overview => Self::TurnByTurn,
         }
     }
 
     pub const fn prev(self) -> Self {
-        self.next()
+        match self {
+            Self::TurnByTurn => Self::Overview,
+            Self::Map => Self::TurnByTurn,
+            Self::Overview => Self::Map,
+        }
     }
 }
 
@@ -178,6 +199,11 @@ pub struct NavState {
     pub street_name: TextBuf,
     pub destination: TextBuf,
     pub instruction_vi: TextBuf,
+    pub map_radius_m: u16,
+    pub map_seg_count: u8,
+    pub map_segs: [MapSeg; MAX_MAP_SEGS],
+    pub map_tile: MapTile,
+    #[cfg(test)]
     pub mock_index: usize,
     pub last_seq: Option<u8>,
     pub packets_rx: u32,
@@ -202,13 +228,44 @@ impl NavState {
             street_name: TextBuf::new(),
             destination: TextBuf::new(),
             instruction_vi: TextBuf::new(),
+            map_radius_m: 0,
+            map_seg_count: 0,
+            map_segs: [MapSeg::ZERO; MAX_MAP_SEGS],
+            map_tile: MapTile::new(),
+            #[cfg(test)]
             mock_index: 0,
             last_seq: None,
             packets_rx: 0,
         }
     }
 
+    /// Resets all navigation state in-place (zero stack allocation — safe on 8 KiB Zephyr stack).
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.arrived = false;
+        self.off_route = false;
+        self.live_ble = false;
+        self.maneuver = Maneuver::None;
+        self.distance_m = 0;
+        self.remaining_m = 0;
+        self.eta_seconds = None;
+        self.speed_limit_kmh = None;
+        self.traffic_light_m = None;
+        self.next_road_sign = RoadSign::None;
+        self.progress_pct = None;
+        self.current_speed_kmh = None;
+        self.street_name.set("");
+        self.destination.set("");
+        self.instruction_vi.set("");
+        self.map_radius_m = 250;
+        self.map_seg_count = 0;
+        self.map_tile.clear();
+        self.last_seq = None;
+        self.packets_rx = 0;
+    }
+
     /// Loads one of the built-in Hanoi mock navigation steps (matches `data/mock/hanoi_navigation.json`).
+    #[cfg(test)]
     pub fn load_mock(&mut self, idx: usize) {
         let step = &MOCK_STEPS[idx % MOCK_STEPS.len()];
         self.mock_index = idx % MOCK_STEPS.len();
@@ -230,11 +287,13 @@ impl NavState {
         self.instruction_vi.set(step.instruction_vi);
     }
 
+    #[cfg(test)]
     pub fn next_mock(&mut self) {
         self.load_mock(self.mock_index + 1);
     }
 }
 
+#[cfg(test)]
 pub struct MockStep {
     pub maneuver: Maneuver,
     pub distance_m: u16,
@@ -250,6 +309,7 @@ pub struct MockStep {
     pub instruction_vi: &'static str,
 }
 
+#[cfg(test)]
 pub const MOCK_STEPS: [MockStep; 5] = [
     MockStep {
         maneuver: Maneuver::Left,

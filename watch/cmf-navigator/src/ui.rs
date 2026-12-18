@@ -28,6 +28,7 @@ pub fn render<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
 
     match ctx.screen {
         Screen::TurnByTurn => draw_turn_by_turn(surf, state, ctx),
+        Screen::Map => draw_map(surf, state, ctx),
         Screen::Overview => draw_overview(surf, state, ctx),
     }
 
@@ -161,6 +162,117 @@ fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     }
 }
 
+fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
+    let has_raster = state.map_tile.has_tile();
+    let bg_col = if has_raster {
+        state.map_tile.draw(surf);
+        crate::map_tile::PALETTE[0]
+    } else {
+        // Fallback: circular radar grid + vector segments until first raster tile arrives
+        let radar_ring = Rgb(20, 44, 56);
+        draw::ring(surf, C, C, 92, 94, radar_ring, BLACK);
+        draw::ring(surf, C, C, 178, 180, radar_ring, BLACK);
+
+        let seg_count = state.map_seg_count as usize;
+        let road_col = Rgb(120, 155, 180);
+        for seg in &state.map_segs[..seg_count] {
+            let x0 = C + (seg.x0 as i32 * 18) / 10;
+            let y0 = C + (seg.y0 as i32 * 18) / 10;
+            let x1 = C + (seg.x1 as i32 * 18) / 10;
+            let y1 = C + (seg.y1 as i32 * 18) / 10;
+            draw::line(surf, x0, y0, x1, y1, 5, road_col, BLACK);
+        }
+        BLACK
+    };
+
+    // Rider heading-up Google Maps blue navigation puck at center (C, C)
+    let gblue = Rgb(38, 132, 255);
+    draw::disc(surf, C, C, 15, WHITE, bg_col);
+    draw::disc(surf, C, C, 12, gblue, WHITE);
+    draw::line(surf, C, C - 8, C - 6, C + 5, 3, WHITE, gblue);
+    draw::line(surf, C, C - 8, C + 6, C + 5, 3, WHITE, gblue);
+
+    // Top 24h clock inside subtle dark pill
+    if let Some((hh, mm)) = ctx.clock {
+        draw::rrect(surf, C - 34, 24, 68, 28, 12, CARD, bg_col);
+        let mut tbuf = [0u8; 5];
+        tbuf[0] = b'0' + (hh / 10);
+        tbuf[1] = b'0' + (hh % 10);
+        tbuf[2] = b':';
+        tbuf[3] = b'0' + (mm / 10);
+        tbuf[4] = b'0' + (mm % 10);
+        let tstr = core::str::from_utf8(&tbuf).unwrap_or("00:00");
+        vn_font::draw_centered(surf, C, 26, tstr, FontSize::Small, 64, WHITE, CARD);
+    }
+
+    // Top Google Maps-style green turn banner
+    let banner_bg = Rgb(15, 118, 78);
+    let banner_sub = Rgb(212, 250, 232);
+    draw::rrect(surf, 66, 58, SIZE - 132, 62, 18, banner_bg, bg_col);
+
+    let mut dbuf = [0u8; 16];
+    let dstr = if state.arrived {
+        "Đã đến"
+    } else {
+        format_distance(state.distance_m as u32, &mut dbuf)
+    };
+    let mut hdr_buf = [0u8; 44];
+    let mut hn = 0usize;
+    hn += write_bytes(dstr.as_bytes(), &mut hdr_buf[hn..]);
+    hn += write_bytes(" · ".as_bytes(), &mut hdr_buf[hn..]);
+    hn += write_bytes(state.maneuver.label_vi().as_bytes(), &mut hdr_buf[hn..]);
+    let hdr = core::str::from_utf8(&hdr_buf[..hn]).unwrap_or("");
+    vn_font::draw_centered(surf, C, 62, hdr, FontSize::Small, SIZE - 154, WHITE, banner_bg);
+
+    let sub = if !state.street_name.is_empty() {
+        state.street_name.as_str()
+    } else if !has_raster && state.map_seg_count == 0 {
+        "Đang tải bản đồ..."
+    } else {
+        ""
+    };
+    if !sub.is_empty() {
+        vn_font::draw_centered(surf, C, 90, sub, FontSize::Small, SIZE - 154, banner_sub, banner_bg);
+    }
+
+    // Bottom Google Maps / G Navigation telemetry pill: Speed + ETA + Remaining
+    draw::rrect(surf, 78, 358, SIZE - 156, 48, 20, CARD, bg_col);
+    let mut ebuf = [0u8; 24];
+    let eta_str = state.eta_seconds.map(|s| format_eta_vi(s, &mut ebuf)).unwrap_or("");
+    let eta_col = traffic_eta_color(state.remaining_m, state.eta_seconds);
+    let mut rbuf = [0u8; 16];
+    let rem_str = if state.remaining_m > 0 {
+        format_distance(state.remaining_m, &mut rbuf)
+    } else {
+        ""
+    };
+
+    if let Some(spd) = state.current_speed_kmh {
+        let mut sbuf = [0u8; 24];
+        let mut sn = 0usize;
+        sn += write_u32(spd as u32, &mut sbuf[sn..]);
+        sn += write_bytes(" km/h".as_bytes(), &mut sbuf[sn..]);
+        let spd_str = core::str::from_utf8(&sbuf[..sn]).unwrap_or("");
+        let spd_col = match state.speed_limit_kmh {
+            Some(lim) if spd > lim => RED,
+            _ => CYAN,
+        };
+        if !eta_str.is_empty() {
+            vn_font::draw_centered(surf, C - 66, 368, spd_str, FontSize::Small, 118, spd_col, CARD);
+            vn_font::draw_centered(surf, C + 58, 368, eta_str, FontSize::Small, 128, eta_col, CARD);
+        } else {
+            vn_font::draw_centered(surf, C, 368, spd_str, FontSize::Small, 220, spd_col, CARD);
+        }
+    } else if !eta_str.is_empty() && !rem_str.is_empty() {
+        vn_font::draw_centered(surf, C - 58, 368, eta_str, FontSize::Small, 130, eta_col, CARD);
+        vn_font::draw_centered(surf, C + 68, 368, rem_str, FontSize::Small, 108, WHITE, CARD);
+    } else if !eta_str.is_empty() {
+        vn_font::draw_centered(surf, C, 368, eta_str, FontSize::Small, 220, eta_col, CARD);
+    } else if !rem_str.is_empty() {
+        vn_font::draw_centered(surf, C, 368, rem_str, FontSize::Small, 220, WHITE, CARD);
+    }
+}
+
 fn draw_overview<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     draw_top_bar(surf, state, ctx);
     vn_font::draw_centered(surf, C, 68, "Tổng quan hành trình", FontSize::Small, 320, DIM, BLACK);
@@ -234,11 +346,12 @@ fn traffic_eta_color(remaining_m: u32, eta_seconds: Option<u16>) -> Rgb {
 fn draw_page_dots<S: Surface>(surf: &mut S, screen: Screen) {
     let idx = match screen {
         Screen::TurnByTurn => 0,
-        Screen::Overview => 1,
+        Screen::Map => 1,
+        Screen::Overview => 2,
     };
     let y = 418;
-    for i in 0..2 {
-        let x = C + (i * 2 - 1) * 10;
+    for i in 0..3 {
+        let x = C + (i - 1) * 16;
         let col = if i == idx { WHITE } else { TRACK };
         draw::disc(surf, x, y, 4, col, BLACK);
     }
@@ -264,7 +377,7 @@ mod tests {
 
         for step in 0..crate::nav::MOCK_STEPS.len() {
             state.load_mock(step);
-            for screen in [Screen::TurnByTurn, Screen::Overview] {
+            for screen in [Screen::TurnByTurn, Screen::Map, Screen::Overview] {
                 let mut fb = Fb::new(&mut pixels);
                 let ctx = UiCtx { screen, clock: Some((8, 35)) };
                 render(&mut fb, &state, &ctx);

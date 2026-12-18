@@ -10,7 +10,8 @@
 #>
 param(
     [switch]$SkipTests,
-    [switch]$Sim
+    [switch]$Sim,
+    [switch]$NoBump
 )
 
 $ErrorActionPreference = "Stop"
@@ -126,10 +127,29 @@ if ($LASTEXITCODE -ne 0) { throw "llvm-objcopy failed" }
 $BinSize = (Get-Item $BinPath).Length
 Write-Host "Raw binary size: $BinSize / 131072 bytes ($([math]::Round($BinSize / 1310.72, 1))% of 128 KiB limit)"
 
-# 5. Pack .wp2app (version 0.1.0 -> (0 << 20) | (1 << 10) | 0 = 1024)
-Write-Host "`n=== 5. Packing cmf-navigator.wp2app ==="
+# 5. Auto-bump patch version in Cargo.toml & pack .wp2app
+$CargoToml = Join-Path $WatchDir "cmf-navigator\Cargo.toml"
+$TomlText = Get-Content -Path $CargoToml -Raw
+if ($TomlText -match 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+    $Major = [int]$Matches[1]
+    $Minor = [int]$Matches[2]
+    $Patch = [int]$Matches[3]
+    if (-not $NoBump) {
+        $Patch += 1
+        $NewVerStr = "$Major.$Minor.$Patch"
+        $TomlText = [regex]::Replace($TomlText, 'version\s*=\s*"\d+\.\d+\.\d+"', "version = `"$NewVerStr`"", 1)
+        Set-Content -Path $CargoToml -Value $TomlText -NoNewline
+    } else {
+        $NewVerStr = "$Major.$Minor.$Patch"
+    }
+    $PackedVer = ($Major -shl 20) -bor ($Minor -shl 10) -bor $Patch
+} else {
+    throw "Could not parse version from $CargoToml"
+}
+
+Write-Host "`n=== 5. Packing cmf-navigator.wp2app v$NewVerStr (packed=$PackedVer) ==="
 if (Test-Path $Wp2Path) { Remove-Item $Wp2Path -Force }
-uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name cmf-navigator --version 1024 --output $Wp2Path
+uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name cmf-navigator --version $PackedVer --output $Wp2Path
 if ($LASTEXITCODE -ne 0) { throw "wp2apps pack failed" }
 
 Write-Host "`n=== Package Verification ==="

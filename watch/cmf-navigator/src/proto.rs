@@ -1,7 +1,7 @@
 //! Binary BLE navigation protocol (`CN` v1) over FMC K-Channel (`MSG_MAX = 128` bytes).
 //! See `docs/NAVIGATION_PROTOCOL.md` for the wire specification.
 
-use crate::nav::{Maneuver, NavState, RoadSign};
+use crate::nav::{MAX_MAP_SEGS, Maneuver, MapSeg, NavState, RoadSign};
 
 pub const MAGIC: [u8; 2] = *b"CN";
 pub const VERSION: u8 = 1;
@@ -9,6 +9,8 @@ pub const VERSION: u8 = 1;
 pub const MSG_NAV_STATE: u8 = 0x01;
 pub const MSG_NAV_TEXT: u8 = 0x02;
 pub const MSG_NAV_STOP: u8 = 0x03;
+pub const MSG_MAP_VECTORS: u8 = 0x04;
+pub const MSG_MAP_TILE: u8 = 0x05;
 pub const MSG_SYNC_REQ: u8 = 0x81;
 
 pub const FLAG_ACTIVE: u8 = 1 << 0;
@@ -53,8 +55,20 @@ pub fn apply(state: &mut NavState, pkt: &[u8]) -> Effect {
             state.live_ble = true;
             state.active = false;
             state.arrived = pkt[4] == 1;
+            state.map_seg_count = 0;
+            state.map_tile.clear();
             state.packets_rx = state.packets_rx.wrapping_add(1);
             Effect::Updated { buzz_turn: false, buzz_speed: false }
+        }
+        MSG_MAP_VECTORS => apply_map_vectors(state, pkt),
+        MSG_MAP_TILE => {
+            state.live_ble = true;
+            state.packets_rx = state.packets_rx.wrapping_add(1);
+            if state.map_tile.apply_chunk(pkt) {
+                Effect::Updated { buzz_turn: false, buzz_speed: false }
+            } else {
+                Effect::None
+            }
         }
         _ => Effect::None,
     }
@@ -140,6 +154,31 @@ fn apply_text(state: &mut NavState, pkt: &[u8]) -> Effect {
     Effect::Updated { buzz_turn: false, buzz_speed: false }
 }
 
+fn apply_map_vectors(state: &mut NavState, pkt: &[u8]) -> Effect {
+    if pkt.len() < 8 || pkt.len() > 128 {
+        return Effect::None;
+    }
+    let radius_10m = pkt[6].max(5);
+    let count = (pkt[7] as usize).min(MAX_MAP_SEGS);
+    if pkt.len() < 8 + count * 4 {
+        return Effect::None;
+    }
+    state.live_ble = true;
+    state.map_radius_m = (radius_10m as u16) * 10;
+    state.map_seg_count = count as u8;
+    for i in 0..count {
+        let off = 8 + i * 4;
+        state.map_segs[i] = MapSeg {
+            x0: pkt[off] as i8,
+            y0: pkt[off + 1] as i8,
+            x1: pkt[off + 2] as i8,
+            y1: pkt[off + 3] as i8,
+        };
+    }
+    state.packets_rx = state.packets_rx.wrapping_add(1);
+    Effect::Updated { buzz_turn: false, buzz_speed: false }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,5 +247,21 @@ mod tests {
         pkt[4] = 5;
         pkt[5] = FLAG_ACTIVE;
         assert_eq!(apply(&mut s, &pkt), Effect::ResyncNeeded);
+    }
+
+    #[test]
+    fn decode_map_vectors_packet() {
+        let mut s = NavState::new();
+        let pkt: [u8; 16] = [
+            b'C', b'N', VERSION, MSG_MAP_VECTORS,
+            1, 0, 25, 2, // seq=1, flags=0, radius=250m, count=2
+            (-50i8) as u8, 0, 50, 0,
+            0, (-80i8) as u8, 0, 80,
+        ];
+        assert_eq!(apply(&mut s, &pkt), Effect::Updated { buzz_turn: false, buzz_speed: false });
+        assert_eq!(s.map_radius_m, 250);
+        assert_eq!(s.map_seg_count, 2);
+        assert_eq!(s.map_segs[0], MapSeg { x0: -50, y0: 0, x1: 50, y1: 0 });
+        assert_eq!(s.map_segs[1], MapSeg { x0: 0, y0: -80, x1: 0, y1: 80 });
     }
 }
