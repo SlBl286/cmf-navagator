@@ -1,6 +1,6 @@
 [package]
 name = "cmf-navigator"
-version = "0.1.2"
+version = "0.1.8"
 edition = "2024"
 description = "Turn-by-turn navigation watch app for CMF Watch Pro 2 with Vietnamese Unicode support"
 license = "MIT"

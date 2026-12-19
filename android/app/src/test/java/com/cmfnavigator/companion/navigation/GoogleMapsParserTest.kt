@@ -137,4 +137,29 @@ class GoogleMapsParserTest {
         assertEquals(150, u.distanceMeters)
         assertEquals("Đ. Hà Huy Tập", u.streetName)
     }
+
+    @Test
+    fun `parses roundabout exit wording and slight turn Vietnamese variants`() {
+        val exit = GoogleMapsParser.parse(
+            RawNavNotification(
+                packageName = GoogleMapsParser.GOOGLE_MAPS_PACKAGE,
+                category = "navigation",
+                title = "250 m",
+                text = "Đi theo lối ra thứ 2 vào Đường Láng",
+            )
+        )!!
+        assertEquals(Maneuver.ROUNDABOUT, exit.maneuver)
+        assertEquals("Đường Láng", exit.streetName)
+
+        val slight = GoogleMapsParser.parse(
+            RawNavNotification(
+                packageName = GoogleMapsParser.GOOGLE_MAPS_PACKAGE,
+                category = "navigation",
+                title = "180 m",
+                text = "Chếch về bên phải vào Phạm Hùng",
+            )
+        )!!
+        assertEquals(Maneuver.SLIGHT_RIGHT, slight.maneuver)
+        assertEquals("Phạm Hùng", slight.streetName)
+    }
 }

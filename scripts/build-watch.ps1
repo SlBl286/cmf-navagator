@@ -54,19 +54,19 @@ for y in range(h):
         dist = math.hypot(dx, dy)
         if dist > 46.5:
             r, g, b, a = 0, 0, 0, 0
-        elif dist > 42.5:
-            r, g, b, a = 0, 212, 255, 255
         else:
-            # Navigation chevron pointing up
-            in_tri = (y >= 18 and y <= 74 and abs(dx) <= (y - 18) * 0.48)
+            # Flat Google Maps emerald circle (#188038) + crisp white navigation dart
+            in_tri = (y >= 18 and y <= 76 and abs(dx) <= (y - 18) * 0.48)
             in_cut = (y > 58 and abs(dx) < (y - 58) * 1.45)
             if in_tri and not in_cut:
-                if dx >= 0:
+                if dx <= 0:
                     r, g, b, a = 255, 255, 255, 255
                 else:
-                    r, g, b, a = 0, 212, 255, 255
+                    r, g, b, a = 232, 245, 233, 255
             else:
-                r, g, b, a = 10, 20, 30, 255
+                r, g, b, a = 24, 128, 56, 255
+            if dist > 45.2:
+                a = max(0, min(255, int((46.5 - dist) / 1.3 * 255)))
         row.extend((r, g, b, a))
     rows.append(bytes(row))
 def chunk(t, d):
@@ -147,9 +147,9 @@ if ($TomlText -match 'version\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
     throw "Could not parse version from $CargoToml"
 }
 
-Write-Host "`n=== 5. Packing cmf-navigator.wp2app v$NewVerStr (packed=$PackedVer) ==="
+Write-Host "`n=== 5. Packing cmf-navigator.wp2app (Navigation) v$NewVerStr (packed=$PackedVer) ==="
 if (Test-Path $Wp2Path) { Remove-Item $Wp2Path -Force }
-uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name cmf-navigator --version $PackedVer --output $Wp2Path
+uv run --project $SdkDir wp2apps pack $BinPath --elf $ElfPath --name Navigation --version $PackedVer --output $Wp2Path
 if ($LASTEXITCODE -ne 0) { throw "wp2apps pack failed" }
 
 Write-Host "`n=== Package Verification ==="

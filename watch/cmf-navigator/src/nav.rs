@@ -201,6 +201,8 @@ pub struct NavState {
     pub next_road_sign: RoadSign,
     pub progress_pct: Option<u8>,
     pub current_speed_kmh: Option<u8>,
+    pub next_maneuver: Maneuver,
+    pub next_distance_m: u16,
     pub street_name: TextBuf,
     pub destination: TextBuf,
     pub instruction_vi: TextBuf,
@@ -233,6 +235,8 @@ impl NavState {
             next_road_sign: RoadSign::None,
             progress_pct: None,
             current_speed_kmh: None,
+            next_maneuver: Maneuver::None,
+            next_distance_m: 0,
             street_name: TextBuf::new(),
             destination: TextBuf::new(),
             instruction_vi: TextBuf::new(),
@@ -265,6 +269,8 @@ impl NavState {
         self.next_road_sign = RoadSign::None;
         self.progress_pct = None;
         self.current_speed_kmh = None;
+        self.next_maneuver = Maneuver::None;
+        self.next_distance_m = 0;
         self.street_name.set("");
         self.destination.set("");
         self.instruction_vi.set("");

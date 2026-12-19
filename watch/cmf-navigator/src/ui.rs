@@ -1,17 +1,20 @@
 //! 466x466 round OLED canvas renderer for CMF Navigator.
-//! Pure black background, high contrast, smooth anti-aliased Vietnamese TrueType text.
+//! Flat Material Google Maps Dark aesthetic, pure black OLED background, high-density glanceable layout.
 
-use crate::icons::{self, AMBER, CYAN, DIM, GREEN, RED};
+use crate::icons::{
+    self, AMBER, DIM, GMAP_GREEN, GMAP_GREEN_ACCENT, GMAP_GREEN_LIGHT, GMAP_OUTLINE, GMAP_SURFACE,
+    GREEN, RED,
+};
 use crate::nav::{
     Maneuver, NavState, RoadSign, SEG_MINOR, SEG_PRIMARY, SEG_ROUTE, SEG_SECONDARY, Screen,
     format_distance, format_eta_vi, write_bytes, write_u32,
 };
 use crate::vn_font::{self, FontSize};
 use cmf_wp2_ui::color::{BLACK, Rgb, WHITE};
-use cmf_wp2_ui::{C, SIZE, Surface, draw, geom};
+use cmf_wp2_ui::{C, SIZE, Surface, draw};
 
-const TRACK: Rgb = Rgb(36, 40, 48);
-const CARD: Rgb = Rgb(20, 24, 30);
+const TRACK: Rgb = GMAP_OUTLINE;
+const CARD: Rgb = GMAP_SURFACE;
 
 pub struct UiCtx {
     pub screen: Screen,
@@ -41,15 +44,15 @@ pub fn render<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
 fn draw_idle<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     draw_top_bar(surf, state, ctx);
     icons::draw_idle_compass(surf, C, 194);
-    vn_font::draw_centered(surf, C, 302, "Sẵn sàng dẫn đường", FontSize::Medium, 360, WHITE, BLACK);
+    vn_font::draw_centered(surf, C, 294, "Sẵn sàng dẫn đường", FontSize::Medium, 360, WHITE, BLACK);
     vn_font::draw_centered(
         surf,
         C,
-        346,
+        338,
         "Mở Google Maps trên điện thoại",
         FontSize::Small,
         360,
-        CYAN,
+        DIM,
         BLACK,
     );
 }
@@ -74,31 +77,72 @@ fn draw_top_bar<S: Surface>(surf: &mut S, _state: &NavState, ctx: &UiCtx) {
     }
     n += write_u32(m as u32, &mut buf[n..]);
     let header = core::str::from_utf8(&buf[..n]).unwrap_or("");
-    vn_font::draw_centered(surf, C, 34, header, FontSize::Small, 160, WHITE, BLACK);
+    vn_font::draw_centered(surf, C, 24, header, FontSize::Small, 140, WHITE, BLACK);
+}
+
+/// Draws text centered on 1 `Medium` line if it fits, or splits cleanly onto 2 `Small` lines.
+#[allow(clippy::too_many_arguments)]
+fn draw_wrapped_text<S: Surface>(
+    surf: &mut S,
+    cx: i32,
+    box_y: i32,
+    box_h: i32,
+    text: &str,
+    max_w: i32,
+    fg: Rgb,
+    bg: Rgb,
+) {
+    if vn_font::measure(text, FontSize::Medium) <= max_w {
+        vn_font::draw_centered(surf, cx, box_y + (box_h - 30) / 2 - 2, text, FontSize::Medium, max_w, fg, bg);
+        return;
+    }
+    if vn_font::measure(text, FontSize::Small) <= max_w {
+        vn_font::draw_centered(surf, cx, box_y + (box_h - 22) / 2 - 2, text, FontSize::Small, max_w, fg, bg);
+        return;
+    }
+
+    // Find best whitespace split point near the middle that keeps line 1 within max_w
+    let mut best_split: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if ch == ' ' && idx > 0 {
+            let candidate = &text[..idx];
+            if vn_font::measure(candidate, FontSize::Small) <= max_w {
+                best_split = Some(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    if let Some(sp) = best_split {
+        let l1 = text[..sp].trim();
+        let l2 = text[sp + 1..].trim();
+        let top_y = box_y + (box_h - 50) / 2;
+        vn_font::draw_centered(surf, cx, top_y, l1, FontSize::Small, max_w, fg, bg);
+        vn_font::draw_centered(surf, cx, top_y + 26, l2, FontSize::Small, max_w, fg, bg);
+    } else {
+        vn_font::draw_centered(surf, cx, box_y + (box_h - 22) / 2 - 2, text, FontSize::Small, max_w, fg, bg);
+    }
 }
 
 fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     draw_top_bar(surf, state, ctx);
 
-    // 1. Live GPS speed badge on the left when available
+    // 1. Classic centered top row: Speed (left) | Large Maneuver Arrow (center) | Speed Limit (right)
     if let Some(spd) = state.current_speed_kmh {
-        icons::draw_current_speed(surf, 100, 134, spd, state.speed_limit_kmh);
+        icons::draw_current_speed(surf, 100, 114, spd, state.speed_limit_kmh);
     }
-
-    // 2. Large maneuver icon centered (or nudged if only one side badge is present)
     let arrow_cx = match (state.current_speed_kmh.is_some(), state.speed_limit_kmh.is_some()) {
-        (true, false) => C + 28,
-        (false, true) => C - 32,
+        (true, false) => C + 24,
+        (false, true) => C - 24,
         _ => C,
     };
-    icons::draw_maneuver(surf, arrow_cx, 134, 48, state.maneuver);
-
-    // 3. Speed limit badge on the right when available
+    icons::draw_maneuver(surf, arrow_cx, 114, 44, state.maneuver);
     if let Some(limit) = state.speed_limit_kmh {
-        icons::draw_speed_limit(surf, 366, 134, limit);
+        icons::draw_speed_limit(surf, 366, 114, limit);
     }
 
-    // 3. Huge smooth distance to next turn (or "Đã đến" on arrival)
+    // 2. Huge centered distance to next turn (or "Đã đến" on arrival)
     let mut dist_buf = [0u8; 16];
     let dist_str = if state.arrived || state.maneuver == Maneuver::Arrive {
         "Đã đến"
@@ -106,31 +150,31 @@ fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
         format_distance(state.distance_m as u32, &mut dist_buf)
     };
     let dist_color = if state.arrived { GREEN } else { WHITE };
-    vn_font::draw_centered(surf, C, 196, dist_str, FontSize::Huge, 390, dist_color, BLACK);
+    vn_font::draw_centered(surf, C, 166, dist_str, FontSize::Huge, 390, dist_color, BLACK);
 
-    // 4. Next street name in smooth Vietnamese Unicode (respecting circular chord)
+    // 3. Centered Vietnamese street name (auto 1-line Medium or 2-line Small so long names never cut off)
     let street = if !state.street_name.is_empty() {
         state.street_name.as_str()
     } else {
         state.maneuver.label_vi()
     };
-    let (cx0, cx1) = geom::chord(274, 314, 16);
-    let chord_w = (cx1 - cx0).max(180);
-    vn_font::draw_centered(surf, C, 274, street, FontSize::Medium, chord_w, CYAN, BLACK);
+    draw_wrapped_text(surf, C, 230, 56, street, 396, GMAP_GREEN_LIGHT, BLACK);
 
-    // 5. Road intelligence row: static traffic light distance OR road sign badge
+    // 4. Contextual pill row (y = 308): Road alert OR Next Step ("Sau đó [mini arrow] 150 m")
     if let Some(tl_m) = state.traffic_light_m {
         if state.next_road_sign != RoadSign::None {
-            icons::draw_traffic_light_pill(surf, C - 82, 338, tl_m);
-            icons::draw_road_sign_pill(surf, C + 86, 338, state.next_road_sign);
+            icons::draw_traffic_light_pill(surf, C - 82, 308, tl_m);
+            icons::draw_road_sign_pill(surf, C + 86, 308, state.next_road_sign);
         } else {
-            icons::draw_traffic_light_pill(surf, C, 338, tl_m);
+            icons::draw_traffic_light_pill(surf, C, 308, tl_m);
         }
     } else if state.next_road_sign != RoadSign::None {
-        icons::draw_road_sign_pill(surf, C, 338, state.next_road_sign);
+        icons::draw_road_sign_pill(surf, C, 308, state.next_road_sign);
+    } else if state.next_maneuver != Maneuver::None {
+        icons::draw_next_step_pill(surf, C, 308, state.next_maneuver, state.next_distance_m);
     }
 
-    // 6. Remaining journey distance + traffic-colored ETA ("33 phút")
+    // 5. Remaining distance · Traffic-colored ETA duration ("3.5 km · 10 phút")
     let mut rem_buf = [0u8; 16];
     let mut eta_buf = [0u8; 24];
     let rem_str = if state.remaining_m > 0 {
@@ -147,13 +191,33 @@ fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
         let w_sep = vn_font::measure(sep, FontSize::Small);
         let w_eta = vn_font::measure(eta_str, FontSize::Small);
         let start_x = C - (w_rem + w_sep + w_eta) / 2;
-        vn_font::draw_str(surf, start_x, 372, rem_str, FontSize::Small, WHITE, BLACK);
-        vn_font::draw_str(surf, start_x + w_rem, 372, sep, FontSize::Small, DIM, BLACK);
-        vn_font::draw_str(surf, start_x + w_rem + w_sep, 372, eta_str, FontSize::Small, eta_col, BLACK);
+        vn_font::draw_str(surf, start_x, 340, rem_str, FontSize::Small, WHITE, BLACK);
+        vn_font::draw_str(surf, start_x + w_rem, 340, sep, FontSize::Small, DIM, BLACK);
+        vn_font::draw_str(surf, start_x + w_rem + w_sep, 340, eta_str, FontSize::Small, eta_col, BLACK);
     } else if !eta_str.is_empty() {
-        vn_font::draw_centered(surf, C, 372, eta_str, FontSize::Small, 280, eta_col, BLACK);
+        vn_font::draw_centered(surf, C, 340, eta_str, FontSize::Small, 280, eta_col, BLACK);
     } else if !rem_str.is_empty() {
-        vn_font::draw_centered(surf, C, 372, rem_str, FontSize::Small, 280, WHITE, BLACK);
+        vn_font::draw_centered(surf, C, 340, rem_str, FontSize::Small, 280, WHITE, BLACK);
+    }
+
+    // 6. Estimated arrival clock ("Đến 23:40") computed from live 24h watch clock + ETA seconds
+    if let (Some((hh, mm)), Some(eta_s)) = (ctx.clock, state.eta_seconds) {
+        if eta_s > 0 {
+            let add_min = (eta_s as u32 + 30) / 60;
+            let total_min = (hh as u32 * 60 + mm as u32 + add_min) % (24 * 60);
+            let arr_h = (total_min / 60) as u8;
+            let arr_m = (total_min % 60) as u8;
+            let mut abuf = [0u8; 20];
+            let mut an = write_bytes("Đến ".as_bytes(), &mut abuf);
+            abuf[an] = b'0' + (arr_h / 10);
+            abuf[an + 1] = b'0' + (arr_h % 10);
+            abuf[an + 2] = b':';
+            abuf[an + 3] = b'0' + (arr_m / 10);
+            abuf[an + 4] = b'0' + (arr_m % 10);
+            an += 5;
+            let astr = core::str::from_utf8(&abuf[..an]).unwrap_or("");
+            vn_font::draw_centered(surf, C, 368, astr, FontSize::Small, 220, DIM, BLACK);
+        }
     }
 
     // 7. Bottom route progress arc (centered at 6 o'clock, spanning 90 deg)
@@ -161,29 +225,25 @@ fn draw_turn_by_turn<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
         let total_span: u32 = 16384;
         let start: u16 = 32768 - (total_span / 2) as u16;
         let fill: u32 = (total_span * (pct.min(100) as u32)) / 100;
-        draw::arc(surf, C, C, 214, 222, start, fill.max(1), CYAN, Some(TRACK), BLACK);
+        draw::arc(surf, C, C, 214, 222, start, fill.max(1), GMAP_GREEN_ACCENT, Some(TRACK), BLACK);
     }
 }
 
 fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     let hc = state.map_high_contrast;
-    let bg_col = if hc { BLACK } else { Rgb(15, 21, 28) };
+    // Flat Google Maps Dark Mode charcoal canvas (zero navy/cyan tint)
+    let bg_col = if hc { BLACK } else { Rgb(30, 32, 36) };
     surf.rect(0, 0, SIZE, SIZE, bg_col.rgb565());
 
-    // Subtle distance reference rings (466x466 native anti-aliased)
-    let ring_col = if hc { Rgb(24, 32, 42) } else { Rgb(26, 36, 48) };
-    draw::ring(surf, C, C, 96, 98, ring_col, bg_col);
-    draw::ring(surf, C, C, 184, 186, ring_col, bg_col);
-
-    // Native 466x466 1:1 anti-aliased vector roads & blue route in z-order (minor -> secondary -> primary -> route)
+    // Native 466x466 1:1 anti-aliased vector roads & Google Maps route in z-order (minor -> secondary -> primary -> route)
     let seg_count = state.map_seg_count as usize;
     let segs = &state.map_segs[..seg_count];
 
-    let minor_col = if hc { Rgb(135, 155, 175) } else { Rgb(84, 102, 122) };
-    let sec_col = if hc { Rgb(232, 240, 248) } else { Rgb(164, 184, 204) };
-    let pri_col = if hc { Rgb(255, 206, 68) } else { Rgb(224, 166, 56) };
-    let route_glow = Rgb(48, 178, 242);
-    let route_core = Rgb(38, 132, 255);
+    let minor_col = if hc { Rgb(130, 134, 140) } else { Rgb(66, 70, 76) };
+    let sec_col = if hc { Rgb(224, 228, 232) } else { Rgb(126, 132, 140) };
+    let pri_col = if hc { Rgb(251, 188, 4) } else { Rgb(224, 170, 54) };
+    let route_border = Rgb(138, 180, 248);
+    let route_core = Rgb(66, 133, 244);
 
     for seg in segs {
         if seg.kind == SEG_MINOR {
@@ -233,8 +293,8 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
             let y0 = C + (seg.y0 as i32) * 2;
             let x1 = C + (seg.x1 as i32) * 2;
             let y1 = C + (seg.y1 as i32) * 2;
-            draw::line(surf, x0, y0, x1, y1, 15, route_glow, bg_col);
-            draw::line(surf, x0, y0, x1, y1, 9, route_core, route_glow);
+            draw::line(surf, x0, y0, x1, y1, 13, route_border, bg_col);
+            draw::line(surf, x0, y0, x1, y1, 9, route_core, route_border);
         }
     }
 
@@ -244,9 +304,19 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     draw::line(surf, C, C - 8, C - 6, C + 5, 3, WHITE, route_core);
     draw::line(surf, C, C - 8, C + 6, C + 5, 3, WHITE, route_core);
 
-    // Top 24h clock inside subtle dark pill
+    // Subtle radius scale badge on left edge (e.g. "320m")
+    if state.map_radius_m > 0 {
+        let mut sc_buf = [0u8; 12];
+        let mut n = write_u32(state.map_radius_m as u32, &mut sc_buf);
+        n += write_bytes(b"m", &mut sc_buf[n..]);
+        let sc_str = core::str::from_utf8(&sc_buf[..n]).unwrap_or("");
+        draw::rrect(surf, 16, C - 14, 62, 26, 10, CARD, bg_col);
+        vn_font::draw_centered(surf, 47, C - 13, sc_str, FontSize::Small, 58, DIM, CARD);
+    }
+
+    // Top 24h clock inside compact dark pill
     if let Some((hh, mm)) = ctx.clock {
-        draw::rrect(surf, C - 34, 24, 68, 28, 12, CARD, bg_col);
+        draw::rrect(surf, C - 34, 16, 68, 26, 11, CARD, bg_col);
         let mut tbuf = [0u8; 5];
         tbuf[0] = b'0' + (hh / 10);
         tbuf[1] = b'0' + (hh % 10);
@@ -254,13 +324,13 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
         tbuf[3] = b'0' + (mm / 10);
         tbuf[4] = b'0' + (mm % 10);
         let tstr = core::str::from_utf8(&tbuf).unwrap_or("00:00");
-        vn_font::draw_centered(surf, C, 26, tstr, FontSize::Small, 64, WHITE, CARD);
+        vn_font::draw_centered(surf, C, 17, tstr, FontSize::Small, 64, WHITE, CARD);
     }
 
-    // Top Google Maps-style green turn banner
-    let banner_bg = Rgb(15, 118, 78);
-    let banner_sub = Rgb(212, 250, 232);
-    draw::rrect(surf, 66, 58, SIZE - 132, 62, 18, banner_bg, bg_col);
+    // Compact top Google Maps flat emerald turn banner (leaves max room for map)
+    let banner_bg = GMAP_GREEN;
+    let banner_sub = Rgb(230, 244, 234);
+    draw::rrect(surf, 62, 46, SIZE - 124, 56, 16, banner_bg, bg_col);
 
     let mut dbuf = [0u8; 16];
     let dstr = if state.arrived {
@@ -274,7 +344,7 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     hn += write_bytes(" · ".as_bytes(), &mut hdr_buf[hn..]);
     hn += write_bytes(state.maneuver.label_vi().as_bytes(), &mut hdr_buf[hn..]);
     let hdr = core::str::from_utf8(&hdr_buf[..hn]).unwrap_or("");
-    vn_font::draw_centered(surf, C, 62, hdr, FontSize::Small, SIZE - 154, WHITE, banner_bg);
+    vn_font::draw_centered(surf, C, 49, hdr, FontSize::Small, SIZE - 144, WHITE, banner_bg);
 
     let sub = if !state.street_name.is_empty() {
         state.street_name.as_str()
@@ -284,11 +354,11 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
         ""
     };
     if !sub.is_empty() {
-        vn_font::draw_centered(surf, C, 90, sub, FontSize::Small, SIZE - 154, banner_sub, banner_bg);
+        vn_font::draw_centered(surf, C, 75, sub, FontSize::Small, SIZE - 144, banner_sub, banner_bg);
     }
 
-    // Bottom Google Maps / G Navigation telemetry pill: Speed + ETA + Remaining
-    draw::rrect(surf, 78, 358, SIZE - 156, 48, 20, CARD, bg_col);
+    // Compact bottom Google Maps telemetry pill: Speed · ETA (traffic color) · Remaining
+    draw::rrect(surf, 68, 362, SIZE - 136, 44, 18, CARD, bg_col);
     let mut ebuf = [0u8; 24];
     let eta_str = state.eta_seconds.map(|s| format_eta_vi(s, &mut ebuf)).unwrap_or("");
     let eta_col = traffic_eta_color(state.remaining_m, state.eta_seconds);
@@ -300,37 +370,41 @@ fn draw_map<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     };
 
     if let Some(spd) = state.current_speed_kmh {
-        let mut sbuf = [0u8; 24];
+        let mut sbuf = [0u8; 16];
         let mut sn = 0usize;
         sn += write_u32(spd as u32, &mut sbuf[sn..]);
         sn += write_bytes(" km/h".as_bytes(), &mut sbuf[sn..]);
         let spd_str = core::str::from_utf8(&sbuf[..sn]).unwrap_or("");
         let spd_col = match state.speed_limit_kmh {
             Some(lim) if spd > lim => RED,
-            _ => CYAN,
+            _ => WHITE,
         };
-        if !eta_str.is_empty() {
-            vn_font::draw_centered(surf, C - 66, 368, spd_str, FontSize::Small, 118, spd_col, CARD);
-            vn_font::draw_centered(surf, C + 58, 368, eta_str, FontSize::Small, 128, eta_col, CARD);
+        if !eta_str.is_empty() && !rem_str.is_empty() {
+            vn_font::draw_centered(surf, C - 96, 371, spd_str, FontSize::Small, 96, spd_col, CARD);
+            vn_font::draw_centered(surf, C + 4, 371, eta_str, FontSize::Small, 100, eta_col, CARD);
+            vn_font::draw_centered(surf, C + 102, 371, rem_str, FontSize::Small, 86, DIM, CARD);
+        } else if !eta_str.is_empty() {
+            vn_font::draw_centered(surf, C - 66, 371, spd_str, FontSize::Small, 120, spd_col, CARD);
+            vn_font::draw_centered(surf, C + 62, 371, eta_str, FontSize::Small, 130, eta_col, CARD);
         } else {
-            vn_font::draw_centered(surf, C, 368, spd_str, FontSize::Small, 220, spd_col, CARD);
+            vn_font::draw_centered(surf, C, 371, spd_str, FontSize::Small, 220, spd_col, CARD);
         }
     } else if !eta_str.is_empty() && !rem_str.is_empty() {
-        vn_font::draw_centered(surf, C - 58, 368, eta_str, FontSize::Small, 130, eta_col, CARD);
-        vn_font::draw_centered(surf, C + 68, 368, rem_str, FontSize::Small, 108, WHITE, CARD);
+        vn_font::draw_centered(surf, C - 58, 371, eta_str, FontSize::Small, 130, eta_col, CARD);
+        vn_font::draw_centered(surf, C + 68, 371, rem_str, FontSize::Small, 110, WHITE, CARD);
     } else if !eta_str.is_empty() {
-        vn_font::draw_centered(surf, C, 368, eta_str, FontSize::Small, 220, eta_col, CARD);
+        vn_font::draw_centered(surf, C, 371, eta_str, FontSize::Small, 220, eta_col, CARD);
     } else if !rem_str.is_empty() {
-        vn_font::draw_centered(surf, C, 368, rem_str, FontSize::Small, 220, WHITE, CARD);
+        vn_font::draw_centered(surf, C, 371, rem_str, FontSize::Small, 220, WHITE, CARD);
     }
 }
 
 fn draw_overview<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     draw_top_bar(surf, state, ctx);
-    vn_font::draw_centered(surf, C, 68, "Tổng quan hành trình", FontSize::Small, 320, DIM, BLACK);
+    vn_font::draw_centered(surf, C, 56, "Tổng quan hành trình", FontSize::Small, 320, DIM, BLACK);
 
-    // Destination / target road card (Google Maps notifications omit final POI name, so fall back to street)
-    draw::rrect(surf, 52, 108, SIZE - 104, 86, 18, CARD, BLACK);
+    // Destination / Next Street card (y = 88..162)
+    draw::rrect(surf, 46, 88, SIZE - 92, 74, 16, CARD, BLACK);
     let (card_lbl, card_val) = if !state.destination.is_empty() {
         ("Điểm đến", state.destination.as_str())
     } else if !state.street_name.is_empty() {
@@ -338,52 +412,88 @@ fn draw_overview<S: Surface>(surf: &mut S, state: &NavState, ctx: &UiCtx) {
     } else {
         ("Điểm đến", "--")
     };
-    vn_font::draw_centered(surf, C, 114, card_lbl, FontSize::Small, 260, DIM, CARD);
-    vn_font::draw_centered(surf, C, 146, card_val, FontSize::Medium, SIZE - 128, WHITE, CARD);
+    vn_font::draw_centered(surf, C, 92, card_lbl, FontSize::Small, 260, DIM, CARD);
+    vn_font::draw_centered(surf, C, 120, card_val, FontSize::Medium, SIZE - 116, WHITE, CARD);
 
-    // Vietnamese instruction
+    // Full Vietnamese instruction (y = 170..220, auto-wraps up to 2 lines)
     let instr = if !state.instruction_vi.is_empty() {
         state.instruction_vi.as_str()
     } else {
         state.maneuver.label_vi()
     };
-    vn_font::draw_centered(surf, C, 208, instr, FontSize::Small, 370, CYAN, BLACK);
+    draw_wrapped_text(surf, C, 168, 52, instr, SIZE - 72, GMAP_GREEN_LIGHT, BLACK);
 
-    // Remaining + ETA card
-    draw::rrect(surf, 52, 250, SIZE - 104, 92, 18, CARD, BLACK);
+    // 2x2 Flat Stats Grid (y = 228..354)
+    let tile_w = 180;
+    let tile_h = 58;
+    let left_x = C - tile_w - 6;
+    let right_x = C + 6;
+
+    // Top-left: Remaining
+    draw::rrect(surf, left_x, 228, tile_w, tile_h, 14, CARD, BLACK);
     let mut rem_buf = [0u8; 16];
-    let mut eta_buf = [0u8; 24];
     let rem = format_distance(state.remaining_m, &mut rem_buf);
-    vn_font::draw_str(surf, 80, 260, "Còn lại:", FontSize::Small, DIM, CARD);
-    vn_font::draw_str(surf, 194, 260, rem, FontSize::Small, WHITE, CARD);
+    vn_font::draw_centered(surf, left_x + tile_w / 2, 232, "Còn lại", FontSize::Small, tile_w - 16, DIM, CARD);
+    vn_font::draw_centered(surf, left_x + tile_w / 2, 256, rem, FontSize::Small, tile_w - 16, WHITE, CARD);
 
-    vn_font::draw_str(surf, 80, 298, "Dự kiến:", FontSize::Small, DIM, CARD);
+    // Top-right: ETA (traffic color)
+    draw::rrect(surf, right_x, 228, tile_w, tile_h, 14, CARD, BLACK);
+    let mut eta_buf = [0u8; 24];
     let eta = state.eta_seconds.map(|s| format_eta_vi(s, &mut eta_buf)).unwrap_or("--");
     let eta_col = traffic_eta_color(state.remaining_m, state.eta_seconds);
-    vn_font::draw_str(surf, 194, 298, eta, FontSize::Small, eta_col, CARD);
+    vn_font::draw_centered(surf, right_x + tile_w / 2, 232, "Dự kiến", FontSize::Small, tile_w - 16, DIM, CARD);
+    vn_font::draw_centered(surf, right_x + tile_w / 2, 256, eta, FontSize::Small, tile_w - 16, eta_col, CARD);
 
-    // Road sign / speed limit line
-    if let Some(lim) = state.speed_limit_kmh {
-        let mut sbuf = [0u8; 28];
-        let mut n = write_bytes("Giới hạn: ".as_bytes(), &mut sbuf);
-        n += write_u32(lim as u32, &mut sbuf[n..]);
-        n += write_bytes(b" km/h", &mut sbuf[n..]);
-        let st = core::str::from_utf8(&sbuf[..n]).unwrap_or("");
-        vn_font::draw_centered(surf, C, 354, st, FontSize::Small, 300, RED, BLACK);
-    }
+    // Bottom-left: Current Speed
+    draw::rrect(surf, left_x, 294, tile_w, tile_h, 14, CARD, BLACK);
+    let mut sbuf = [0u8; 16];
+    let spd_txt = match state.current_speed_kmh {
+        Some(s) => {
+            let mut n = write_u32(s as u32, &mut sbuf);
+            n += write_bytes(" km/h".as_bytes(), &mut sbuf[n..]);
+            core::str::from_utf8(&sbuf[..n]).unwrap_or("--")
+        }
+        None => "--",
+    };
+    vn_font::draw_centered(surf, left_x + tile_w / 2, 298, "Tốc độ", FontSize::Small, tile_w - 16, DIM, CARD);
+    vn_font::draw_centered(surf, left_x + tile_w / 2, 322, spd_txt, FontSize::Small, tile_w - 16, WHITE, CARD);
+
+    // Bottom-right: Speed Limit
+    draw::rrect(surf, right_x, 294, tile_w, tile_h, 14, CARD, BLACK);
+    let mut lbuf = [0u8; 16];
+    let lim_txt = match state.speed_limit_kmh {
+        Some(l) => {
+            let mut n = write_u32(l as u32, &mut lbuf);
+            n += write_bytes(" km/h".as_bytes(), &mut lbuf[n..]);
+            core::str::from_utf8(&lbuf[..n]).unwrap_or("--")
+        }
+        None => "--",
+    };
+    vn_font::draw_centered(surf, right_x + tile_w / 2, 298, "Giới hạn", FontSize::Small, tile_w - 16, DIM, CARD);
+    vn_font::draw_centered(
+        surf,
+        right_x + tile_w / 2,
+        322,
+        lim_txt,
+        FontSize::Small,
+        tile_w - 16,
+        if state.speed_limit_kmh.is_some() { RED } else { DIM },
+        CARD,
+    );
+
     if state.next_road_sign != RoadSign::None {
-        vn_font::draw_centered(surf, C, 384, state.next_road_sign.label_vi(), FontSize::Small, 280, AMBER, BLACK);
+        icons::draw_road_sign_pill(surf, C, 380, state.next_road_sign);
     }
 }
 
 /// Estimates traffic congestion severity from Google Maps remaining distance & ETA.
-/// Normal (>= 22 km/h) -> WHITE, Moderate congestion (12..21 km/h) -> AMBER, Heavy (< 12 km/h) -> RED.
+/// Normal (>= 22 km/h) -> Google Green, Moderate (12..21 km/h) -> Google Amber, Heavy (< 12 km/h) -> Google Red.
 fn traffic_eta_color(remaining_m: u32, eta_seconds: Option<u16>) -> Rgb {
     let Some(eta_s) = eta_seconds else {
-        return WHITE;
+        return GMAP_GREEN_LIGHT;
     };
     if remaining_m < 500 || eta_s < 120 {
-        return WHITE;
+        return GMAP_GREEN_LIGHT;
     }
     let avg_kmh = (remaining_m as u64 * 36) / (eta_s as u64 * 10);
     if avg_kmh < 12 {
@@ -391,7 +501,7 @@ fn traffic_eta_color(remaining_m: u32, eta_seconds: Option<u16>) -> Rgb {
     } else if avg_kmh < 22 {
         AMBER
     } else {
-        WHITE
+        GMAP_GREEN_LIGHT
     }
 }
 
@@ -401,7 +511,7 @@ fn draw_page_dots<S: Surface>(surf: &mut S, screen: Screen) {
         Screen::Map => 1,
         Screen::Overview => 2,
     };
-    let y = 418;
+    let y = 420;
     for i in 0..3 {
         let x = C + (i - 1) * 16;
         let col = if i == idx { WHITE } else { TRACK };

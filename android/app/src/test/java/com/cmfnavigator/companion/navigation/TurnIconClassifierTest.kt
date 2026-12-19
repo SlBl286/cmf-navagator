@@ -111,4 +111,45 @@ class TurnIconClassifierTest {
         drawLine(r, 16, 1, 22, 6, 1)
         assertEquals(Maneuver.ROUNDABOUT, TurnIconClassifier.classifyGrid(r))
     }
+
+    @Test
+    fun `classifies tight-cropped slight left and slight right with edge-flush stem`() {
+        // Real Google Maps slight_left has its vertical stem flush to the right edge (botMeanX ~ 24)
+        val sLeft = newGrid()
+        drawLine(sLeft, 24, 30, 24, 15, 2)
+        drawLine(sLeft, 24, 15, 4, 3, 2)
+        drawLine(sLeft, 2, 2, 13, 2, 2)
+        drawLine(sLeft, 2, 2, 2, 11, 2)
+        assertEquals(Maneuver.SLIGHT_LEFT, TurnIconClassifier.classifyGrid(sLeft))
+
+        // Real Google Maps slight_right has its vertical stem flush to the left edge (botMeanX ~ 7)
+        val sRight = newGrid()
+        drawLine(sRight, 7, 30, 7, 15, 2)
+        drawLine(sRight, 7, 15, 27, 3, 2)
+        drawLine(sRight, 29, 2, 18, 2, 2)
+        drawLine(sRight, 29, 2, 29, 11, 2)
+        assertEquals(Maneuver.SLIGHT_RIGHT, TurnIconClassifier.classifyGrid(sRight))
+    }
+
+    @Test
+    fun `classifies roundabout with dim gray ring in softGrid even when bright path looks straight`() {
+        // Bright grid only has entry stem + right-side arc + straight top exit
+        val bright = newGrid()
+        drawLine(bright, 16, 30, 16, 23, 2)
+        drawLine(bright, 16, 9, 16, 2, 2)
+        drawLine(bright, 16, 1, 10, 7, 1)
+        drawLine(bright, 16, 1, 22, 7, 1)
+
+        // Soft grid includes the dim gray inactive left side of the ring (with a 1px gap)
+        val soft = newGrid()
+        for (y in 0..31) {
+            for (x in 0..31) {
+                val d = hypot((x - 16).toDouble(), (y - 16).toDouble())
+                if (d in 6.5..9.0 && !(x == 8 && y == 16)) soft[y][x] = true
+            }
+        }
+        drawLine(soft, 16, 25, 16, 31, 2)
+        drawLine(soft, 16, 7, 16, 2, 2)
+        assertEquals(Maneuver.ROUNDABOUT, TurnIconClassifier.classifyGrid(bright, soft))
+    }
 }

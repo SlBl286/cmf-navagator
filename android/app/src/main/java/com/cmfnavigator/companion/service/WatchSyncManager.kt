@@ -205,7 +205,10 @@ object WatchSyncManager {
                 distanceMeters = distanceMeters,
                 showRouteLine = cfg.showRouteLine,
             )
-            if (segs.isEmpty()) return@launch
+            if (segs.isEmpty()) {
+                NavigationBus.log("VECTOR_MAP skipped: 0 segments (OSM chưa tải)")
+                return@launch
+            }
             mapTileFrameId = (mapTileFrameId + 1) and 0xFF
             val frameId = mapTileFrameId
             val chunks = NavProtocol.encodeMapVectorChunks(
@@ -214,17 +217,24 @@ object WatchSyncManager {
                 segments = segs,
                 highContrast = cfg.style == MapStyle.HIGH_CONTRAST,
             )
-            for (pkt in chunks) {
+            for ((idx, pkt) in chunks.withIndex()) {
                 if (session !== s) return@launch
+                var sendErr: String? = null
                 val ok = sendMutex.withLock {
                     runCatching {
                         s.send(pkt)
                         NavigationBus.recordTx(seq)
                         true
-                    }.getOrDefault(false)
+                    }.getOrElse { e ->
+                        sendErr = e.message ?: e.javaClass.simpleName
+                        false
+                    }
                 }
-                if (!ok) return@launch
-                delay(10)
+                if (!ok) {
+                    NavigationBus.log("TX VECTOR_MAP #$frameId chunk ${idx + 1}/${chunks.size} err: $sendErr")
+                    return@launch
+                }
+                delay(15)
             }
             NavigationBus.log("TX VECTOR_MAP #$frameId (${segs.size} segs / ${chunks.size} pkts, ${radiusM.toInt()}m)")
         }

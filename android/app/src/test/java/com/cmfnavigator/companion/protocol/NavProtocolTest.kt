@@ -53,6 +53,8 @@ class NavProtocolTest {
             25,                      // progress_pct = 25
             38,                      // current_speed_kmh = 38
             1,                       // ALERT_BUZZ_TURN
+            0,                       // next_maneuver = NONE
+            0, 0,                    // next_distance_m = 0
             0,                       // reserved
         )
 

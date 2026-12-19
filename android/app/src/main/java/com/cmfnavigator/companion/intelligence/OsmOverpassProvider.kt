@@ -348,12 +348,18 @@ class OsmOverpassProvider(
                 return
             }
             if (now2 - lastFetchAtMs < MIN_FETCH_INTERVAL_MS) return
-            lastFetchAtMs = now2
 
-            runCatching {
-                val query = buildOverpassQuery(lat, lon)
+            val query = buildOverpassQuery(lat, lon)
+            val result = runCatching {
                 val body = fetcher(query)
                 val parsed = parseOverpassJsonFull(body)
+                if (parsed.roadPolylines.isEmpty() && parsed.pois.isEmpty()) {
+                    throw IllegalStateException("Empty OSM tile")
+                }
+                parsed
+            }
+            result.onSuccess { parsed ->
+                lastFetchAtMs = now2
                 cachedSpeedWays = parsed.speedWays
                 cachedRoadPolylines = parsed.roadPolylines
                 cachedStyledRoads = parsed.styledRoads
@@ -363,7 +369,9 @@ class OsmOverpassProvider(
                     "OSM cached: ${parsed.roadPolylines.size} roads, ${parsed.speedWays.size} speed, ${parsed.pois.size} POIs"
                 )
             }.onFailure {
-                NavigationBus.log("OSM fetch skipped: ${it.message}")
+                // Retry quickly (5s) after a mirror failure instead of waiting 25s
+                lastFetchAtMs = now2 - MIN_FETCH_INTERVAL_MS + 5_000L
+                NavigationBus.log("OSM fetch error: ${it.message}")
             }
         }
     }
@@ -376,10 +384,14 @@ class OsmOverpassProvider(
     )
 
     companion object {
-        private const val REFRESH_DISTANCE_M = 750.0
+        private const val REFRESH_DISTANCE_M = 600.0
         private const val MIN_FETCH_INTERVAL_MS = 25_000L
-        private const val BBOX_DELTA_DEG = 0.0135 // ~1.5 km radius around GPS
-        private const val OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+        private const val BBOX_DELTA_DEG = 0.009 // ~1.0 km radius (fast & reliable in dense VN cities)
+        private val OVERPASS_MIRRORS = listOf(
+            "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+            "https://overpass-api.de/api/interpreter",
+            "https://overpass.kumi.systems/api/interpreter",
+        )
 
         fun buildOverpassQuery(lat: Double, lon: Double): String {
             val s = "%.5f".format(java.util.Locale.US, lat - BBOX_DELTA_DEG)
@@ -468,25 +480,38 @@ class OsmOverpassProvider(
         }
 
         private suspend fun defaultHttpFetch(query: String): String = withContext(Dispatchers.IO) {
-            val conn = (URL(OVERPASS_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 8000
-                readTimeout = 10000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
-                setRequestProperty("User-Agent", "CMF-Navigator/0.1 (Android)")
-            }
-            try {
-                val payload = "data=" + URLEncoder.encode(query, "UTF-8")
-                conn.outputStream.use { it.write(payload.toByteArray(Charsets.UTF_8)) }
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    throw IllegalStateException("HTTP $code")
+            val payload = ("data=" + URLEncoder.encode(query, "UTF-8")).toByteArray(Charsets.UTF_8)
+            var lastErr: Exception? = null
+            for (mirror in OVERPASS_MIRRORS) {
+                try {
+                    val conn = (URL(mirror).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        connectTimeout = 7000
+                        readTimeout = 10000
+                        doOutput = true
+                        setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+                        setRequestProperty("Accept", "application/json")
+                        setRequestProperty("User-Agent", "CMF-Navigator/0.1 (Android)")
+                    }
+                    try {
+                        conn.outputStream.use { it.write(payload) }
+                        val code = conn.responseCode
+                        if (code !in 200..299) {
+                            throw IllegalStateException("HTTP $code")
+                        }
+                        val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                        if (text.contains("\"elements\"") && text.length > 800) {
+                            return@withContext text
+                        }
+                        throw IllegalStateException("Empty mirror response (${text.length}B)")
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (e: Exception) {
+                    lastErr = e
                 }
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } finally {
-                conn.disconnect()
             }
+            throw lastErr ?: IllegalStateException("All Overpass mirrors failed")
         }
     }
 }

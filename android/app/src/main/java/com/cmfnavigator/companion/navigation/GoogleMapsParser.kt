@@ -112,7 +112,10 @@ object GoogleMapsParser {
             ?: raw.iconManeuver?.takeIf { it != Maneuver.NONE }
             ?: Maneuver.STRAIGHT
 
-        // 6. Street name & 100% Vietnamese instruction (never leak English "toward / onto / Turn...")
+        // 6. Optional follow-up maneuver ("Sau đó rẽ phải..." / "Then turn left...")
+        val (nextManeuver, nextDist) = parseFollowUpStep(combinedLower)
+
+        // 7. Street name & 100% Vietnamese instruction (never leak English "toward / onto / Turn...")
         val street = extractStreetName(title, body)
         val instruction = buildInstructionVi(maneuver, street)
 
@@ -124,6 +127,8 @@ object GoogleMapsParser {
             distanceMeters = distanceMeters,
             remainingMeters = remainingMeters,
             etaSeconds = etaSeconds,
+            nextManeuver = nextManeuver,
+            nextDistanceMeters = nextDist,
             streetName = street,
             instructionVi = instruction,
         )
@@ -179,16 +184,20 @@ object GoogleMapsParser {
         lower.contains("quay đầu") || lower.contains("u-turn") || lower.contains("u turn") ->
             Maneuver.UTURN_LEFT
         lower.contains("vòng xoay") || lower.contains("vòng xuyến") || lower.contains("bùng binh") ||
-            lower.contains("roundabout") || lower.contains("rotary") ->
+            lower.contains("lối ra thứ") || lower.contains("ra lối thứ") ||
+            lower.contains("roundabout") || lower.contains("rotary") ||
+            Regex("""\b[1-6](?:st|nd|rd|th)\s+exit\b""").containsMatchIn(lower) ->
             Maneuver.ROUNDABOUT
         lower.contains("ngoặt trái") || lower.contains("rẽ gắt sang trái") || lower.contains("sharp left") ->
             Maneuver.SHARP_LEFT
         lower.contains("ngoặt phải") || lower.contains("rẽ gắt sang phải") || lower.contains("sharp right") ->
             Maneuver.SHARP_RIGHT
         lower.contains("chếch trái") || lower.contains("chếch sang trái") ||
+            lower.contains("chếch về bên trái") || lower.contains("nghiêng sang trái") ||
             lower.contains("slight left") || lower.contains("bear left") ->
             Maneuver.SLIGHT_LEFT
         lower.contains("chếch phải") || lower.contains("chếch sang phải") ||
+            lower.contains("chếch về bên phải") || lower.contains("nghiêng sang phải") ||
             lower.contains("slight right") || lower.contains("bear right") ->
             Maneuver.SLIGHT_RIGHT
         lower.contains("làn trái") || lower.contains("bên trái") || lower.contains("giữ trái") ||
@@ -229,6 +238,19 @@ object GoogleMapsParser {
             return body.replace(LEADING_DIST_SEP_REGEX, "").trim().ifBlank { body }
         }
         return strippedTitle.ifBlank { title }
+    }
+
+    private val FOLLOW_UP_REGEX = Regex(
+        """(?:sau đó|tiếp theo|then)\s+(.+)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun parseFollowUpStep(lower: String): Pair<Maneuver, Int> {
+        val m = FOLLOW_UP_REGEX.find(lower) ?: return Maneuver.NONE to 0
+        val tail = m.groupValues[1]
+        val nextMan = classifyManeuverFromText(tail) ?: return Maneuver.NONE to 0
+        val nextDist = parseDistanceMeters(tail) ?: 0
+        return nextMan to nextDist
     }
 
     private fun normalizeSpaces(s: String?): String =

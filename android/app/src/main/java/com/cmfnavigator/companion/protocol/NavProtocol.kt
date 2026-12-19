@@ -62,6 +62,8 @@ data class NavUpdate(
     val roadSign: RoadSign = RoadSign.NONE,
     val progressPct: Int? = null,
     val currentSpeedKmh: Int? = null,
+    val nextManeuver: Maneuver = Maneuver.NONE,
+    val nextDistanceMeters: Int = 0,
     val streetName: String = "",
     val destination: String = "",
     val instructionVi: String = "",
@@ -146,7 +148,7 @@ object NavProtocol {
         val progress = update.progressPct?.coerceIn(0, 100) ?: 0xFF
         val curSpeed = update.currentSpeedKmh?.coerceIn(0, 254) ?: 0xFF
 
-        return ByteArray(21).apply {
+        return ByteArray(24).apply {
             this[0] = MAGIC_0
             this[1] = MAGIC_1
             this[2] = VERSION
@@ -163,7 +165,9 @@ object NavProtocol {
             this[17] = (progress and 0xFF).toByte()
             this[18] = (curSpeed and 0xFF).toByte()
             this[19] = (alerts and 0xFF).toByte()
-            this[20] = 0
+            this[20] = (update.nextManeuver.wireId and 0xFF).toByte()
+            putLe16(21, update.nextDistanceMeters.coerceIn(0, 0xFFFF))
+            this[23] = 0
         }
     }
 
@@ -201,7 +205,7 @@ object NavProtocol {
         val capped = segments.take(80)
         if (capped.isEmpty()) return emptyList()
         val radius10m = (radiusMeters / 10).coerceIn(5, 255)
-        val perPacket = 24
+        val perPacket = 20 // 8 + 20*5 = 108 bytes (comfortably under 128-byte K-channel limit)
         val totalChunks = (capped.size + perPacket - 1) / perPacket
         val out = ArrayList<ByteArray>(totalChunks)
         for (c in 0 until totalChunks) {

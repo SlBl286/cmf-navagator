@@ -10,7 +10,7 @@ import kotlin.math.abs
 /**
  * Classifies Google Maps navigation notification `largeIcon` turn arrows into [Maneuver].
  *
- * The core [classifyGrid] operates on a normalized 32x32 boolean foreground grid so it can be
+ * The core [classifyGrid] operates on normalized 32x32 boolean grids so it can be
  * unit-tested directly on the JVM without Robolectric or native Android bitmaps.
  */
 object TurnIconClassifier {
@@ -33,7 +33,7 @@ object TurnIconClassifier {
         }
     }
 
-    /** Converts an Android [Bitmap] into a normalized 32x32 foreground grid and classifies it. */
+    /** Converts an Android [Bitmap] into normalized 32x32 foreground grids and classifies it. */
     fun classifyBitmap(bitmap: Bitmap): Maneuver? {
         val w = bitmap.width
         val h = bitmap.height
@@ -51,17 +51,43 @@ object TurnIconClassifier {
         )
         val lightBg = corners.count { isOpaqueLight(it) } >= 3
 
-        fun isFg(px: Int): Boolean {
-            val a = (px ushr 24) and 0xFF
-            if (a < 96) return false
+        fun luma(px: Int): Int {
             val r = (px ushr 16) and 0xFF
             val g = (px ushr 8) and 0xFF
             val b = px and 0xFF
-            val luma = (r * 299 + g * 587 + b * 114) / 1000
-            return if (lightBg) luma < 140 else luma > 150
+            return (r * 299 + g * 587 + b * 114) / 1000
         }
 
-        // Find tight bounding box of foreground pixels
+        // Strict foreground: bright active arrow path
+        fun isBrightFg(px: Int): Boolean {
+            val a = (px ushr 24) and 0xFF
+            if (a < 96) return false
+            val l = luma(px)
+            return if (lightBg) l < 140 else l > 150
+        }
+
+        // Soft foreground: includes translucent/dim gray roundabout ring drawn by Google Maps
+        fun isSoftFg(px: Int): Boolean {
+            val a = (px ushr 24) and 0xFF
+            if (a < 32) return false
+            val l = luma(px)
+            return if (lightBg) l < 215 else l > 50
+        }
+
+        // Bounding box of bright foreground (active path)
+        val brightBox = findBounds(pixels, w, h, ::isBrightFg) ?: return null
+        val brightGrid = downsampleBox(pixels, w, brightBox, ::isBrightFg)
+
+        // Bounding box of soft foreground (active path + dim roundabout circle)
+        val softBox = findBounds(pixels, w, h, ::isSoftFg)
+        val softGrid = if (softBox != null) downsampleBox(pixels, w, softBox, ::isSoftFg) else brightGrid
+
+        return classifyGrid(brightGrid, softGrid)
+    }
+
+    private data class Bounds(val minX: Int, val minY: Int, val maxX: Int, val maxY: Int)
+
+    private fun findBounds(pixels: IntArray, w: Int, h: Int, pred: (Int) -> Boolean): Bounds? {
         var minX = w
         var minY = h
         var maxX = -1
@@ -69,7 +95,7 @@ object TurnIconClassifier {
         for (y in 0 until h) {
             val rowOff = y * w
             for (x in 0 until w) {
-                if (isFg(pixels[rowOff + x])) {
+                if (pred(pixels[rowOff + x])) {
                     if (x < minX) minX = x
                     if (x > maxX) maxX = x
                     if (y < minY) minY = y
@@ -79,26 +105,58 @@ object TurnIconClassifier {
         }
         val bw = maxX - minX + 1
         val bh = maxY - minY + 1
-        if (bw < 4 || bh < 4) return null
+        return if (bw >= 4 && bh >= 4) Bounds(minX, minY, maxX, maxY) else null
+    }
 
-        // Downsample bounding box into a normalized 32x32 boolean grid
+    /**
+     * Downsamples a bounding box into a 32x32 boolean grid using box-OR sampling so thin
+     * 1-2px roundabout rings never break apart into disconnected pixels.
+     */
+    private fun downsampleBox(
+        pixels: IntArray,
+        w: Int,
+        box: Bounds,
+        pred: (Int) -> Boolean,
+    ): Array<BooleanArray> {
+        val bw = box.maxX - box.minX + 1
+        val bh = box.maxY - box.minY + 1
         val grid = Array(GRID_SIZE) { BooleanArray(GRID_SIZE) }
         for (gy in 0 until GRID_SIZE) {
-            val sy = minY + (gy * bh) / GRID_SIZE
-            val rowOff = sy * w
+            val sy0 = box.minY + (gy * bh) / GRID_SIZE
+            val sy1 = (box.minY + ((gy + 1) * bh) / GRID_SIZE - 1).coerceAtLeast(sy0).coerceAtMost(box.maxY)
             for (gx in 0 until GRID_SIZE) {
-                val sx = minX + (gx * bw) / GRID_SIZE
-                grid[gy][gx] = isFg(pixels[rowOff + sx])
+                val sx0 = box.minX + (gx * bw) / GRID_SIZE
+                val sx1 = (box.minX + ((gx + 1) * bw) / GRID_SIZE - 1).coerceAtLeast(sx0).coerceAtMost(box.maxX)
+                var hit = false
+                loop@ for (sy in sy0..sy1) {
+                    val rowOff = sy * w
+                    for (sx in sx0..sx1) {
+                        if (pred(pixels[rowOff + sx])) {
+                            hit = true
+                            break@loop
+                        }
+                    }
+                }
+                grid[gy][gx] = hit
             }
         }
-        return classifyGrid(grid)
+        return grid
     }
 
     /**
      * Pure-Kotlin geometric classifier over a bounding-box-normalized 32x32 binary arrow grid.
+     * [softGrid] optionally includes dim/translucent pixels (e.g., Google Maps' inactive roundabout ring).
      */
-    fun classifyGrid(grid: Array<BooleanArray>): Maneuver? {
+    fun classifyGrid(
+        grid: Array<BooleanArray>,
+        softGrid: Array<BooleanArray> = grid,
+    ): Maneuver? {
         require(grid.size == GRID_SIZE && grid[0].size == GRID_SIZE)
+
+        // 1. Roundabout check FIRST on softGrid (which preserves the dim gray ring) as well as bright grid
+        if (looksLikeRoundabout(softGrid) || (softGrid !== grid && looksLikeRoundabout(grid))) {
+            return Maneuver.ROUNDABOUT
+        }
 
         var total = 0
         var sumX = 0.0
@@ -128,22 +186,15 @@ object TurnIconClassifier {
 
         val botMeanX = botSumX / botCount
 
-        // 1. Check for hollow ring / roundabout in the middle band (y = 10..22)
-        if (looksLikeRoundabout(grid)) {
-            return Maneuver.ROUNDABOUT
-        }
-
         // 2. Check for U-turn: two distinct vertical stems in the lower half + arch across top
         val uTurn = detectUTurn(grid)
         if (uTurn != null) return uTurn
 
-        // 3. Check for Sharp Left / Sharp Right: two separated segments in mid-band (stem + downward tip)
-        //    and stem clearly offset to one side at bottom
+        // 3. Check for Sharp Left / Sharp Right: stem + downward-angled arrowhead tip
         val sharp = detectSharpTurn(grid, botMeanX)
         if (sharp != null) return sharp
 
-        // 4. Straight arrow: horizontally symmetric, bottom stem near center (13..18),
-        //    widest horizontal span in upper-mid (arrowhead) and narrow stem at bottom.
+        // 4. Straight arrow: horizontally symmetric, bottom stem near center (12.5..18.5), narrow bottom stem
         val lrAsym = abs(leftHalf - rightHalf).toDouble() / total
         val topAsym = abs(topLeft - topRight).toDouble() / (topLeft + topRight).coerceAtLeast(1)
         val botSpan = rowSpan(grid, 24..30)
@@ -151,44 +202,53 @@ object TurnIconClassifier {
             return Maneuver.STRAIGHT
         }
 
-        // 5. Distinguish 90-degree Left/Right vs Slight Left/Right:
-        //    - 90-degree turn: stem enters clearly on the opposite side (botMeanX > 18 for LEFT, < 13 for RIGHT)
-        //      and arrowhead tip sits on the far side in y = 4..18.
-        //    - Slight turn: stem enters closer to center/slightly offset, tip reaches top corner (y <= 3).
-        val topLeftCorner = countBox(grid, 0..7, 0..5)
-        val topRightCorner = countBox(grid, 24..31, 0..5)
-        val farLeftMid = countBox(grid, 0..5, 6..18)
-        val farRightMid = countBox(grid, 26..31, 6..18)
-
-        // Direction is primarily determined by where the arrow goes relative to the bottom stem
+        // 5. Distinguish 90-degree Left/Right vs Slight Left/Right (45-degree diagonal):
+        //    In a tight 32x32 bounding box:
+        //    - Slight Left: tip sits at the top-left corner (x=0..6, y=0..6), far-left edge (x=0..4)
+        //      has meanY < 9.5, and there is NO long horizontal crossbar across y=8..16.
+        //    - 90-deg Left: far-left tip (x=0..4) sits at mid-height (meanY >= 9.5) and there IS
+        //      a long horizontal shaft (span >= 18) in y=7..16.
         val meanX = sumX / total
         val goesLeft = (meanX < botMeanX - 1.2) || (topLeft > topRight + 10)
         val goesRight = (meanX > botMeanX + 1.2) || (topRight > topLeft + 10)
 
+        val hasHorizontalBar = (7..16).any { y ->
+            horizontalSegments(grid[y]).any { (it.last - it.first) >= 18 }
+        }
+
         if (goesLeft && !goesRight) {
-            return if (topLeftCorner >= 8 && botMeanX < 20.5) {
-                Maneuver.SLIGHT_LEFT
-            } else {
-                Maneuver.LEFT
-            }
+            val topLeftCorner = countBox(grid, 0..7, 0..7)
+            val farLeftMeanY = meanYInColumns(grid, 0..4)
+            val isSlight = topLeftCorner >= 6 &&
+                (farLeftMeanY != null && farLeftMeanY < 11.5) &&
+                !hasHorizontalBar
+            return if (isSlight) Maneuver.SLIGHT_LEFT else Maneuver.LEFT
         }
         if (goesRight && !goesLeft) {
-            return if (topRightCorner >= 8 && botMeanX > 10.5) {
-                Maneuver.SLIGHT_RIGHT
-            } else {
-                Maneuver.RIGHT
-            }
+            val topRightCorner = countBox(grid, 24..31, 0..7)
+            val farRightMeanY = meanYInColumns(grid, 27..31)
+            val isSlight = topRightCorner >= 6 &&
+                (farRightMeanY != null && farRightMeanY < 11.5) &&
+                !hasHorizontalBar
+            return if (isSlight) Maneuver.SLIGHT_RIGHT else Maneuver.RIGHT
         }
 
         return Maneuver.STRAIGHT
     }
 
     /**
-     * Topologically detects an enclosed hollow ring (roundabout): flood-fills all background
-     * pixels reachable from the 32x32 border; any remaining unvisited background pixels form
-     * an enclosed hole inside the icon.
+     * Topologically detects an enclosed hollow ring (roundabout).
+     * First applies a 1-pixel morphological closing to seal any 1-2px gap in thin rings
+     * without ever closing the wide (>= 6px) gap of a U-turn, then flood-fills from the border.
      */
     private fun looksLikeRoundabout(grid: Array<BooleanArray>): Boolean {
+        if (hasCentralHole(grid)) return true
+        // Seal 1px cracks via morphological close (dilate 1px on 4-neighbors -> erode 1px)
+        val closed = morphClose1(grid)
+        return hasCentralHole(closed)
+    }
+
+    private fun hasCentralHole(grid: Array<BooleanArray>): Boolean {
         val visited = Array(GRID_SIZE) { BooleanArray(GRID_SIZE) }
         val queue = ArrayDeque<Int>()
 
@@ -216,16 +276,52 @@ object TurnIconClassifier {
         }
 
         var holePixels = 0
+        var sumX = 0
+        var sumY = 0
         for (y in 4 until GRID_SIZE - 4) {
             for (x in 4 until GRID_SIZE - 4) {
-                if (!grid[y][x] && !visited[y][x]) holePixels++
+                if (!grid[y][x] && !visited[y][x]) {
+                    holePixels++
+                    sumX += x
+                    sumY += y
+                }
             }
         }
-        return holePixels >= 16
+        if (holePixels < 10) return false
+        val meanX = sumX.toDouble() / holePixels
+        val meanY = sumY.toDouble() / holePixels
+        return meanX in 5.0..26.0 && meanY in 5.0..26.0
+    }
+
+    private fun morphClose1(grid: Array<BooleanArray>): Array<BooleanArray> {
+        val dilated = Array(GRID_SIZE) { BooleanArray(GRID_SIZE) }
+        for (y in 0 until GRID_SIZE) {
+            for (x in 0 until GRID_SIZE) {
+                if (grid[y][x] ||
+                    (x > 0 && grid[y][x - 1]) ||
+                    (x + 1 < GRID_SIZE && grid[y][x + 1]) ||
+                    (y > 0 && grid[y - 1][x]) ||
+                    (y + 1 < GRID_SIZE && grid[y + 1][x])
+                ) {
+                    dilated[y][x] = true
+                }
+            }
+        }
+        val eroded = Array(GRID_SIZE) { BooleanArray(GRID_SIZE) }
+        for (y in 1 until GRID_SIZE - 1) {
+            for (x in 1 until GRID_SIZE - 1) {
+                eroded[y][x] = dilated[y][x] &&
+                    dilated[y][x - 1] &&
+                    dilated[y][x + 1] &&
+                    dilated[y - 1][x] &&
+                    dilated[y + 1][x]
+            }
+        }
+        return eroded
     }
 
     private fun detectUTurn(grid: Array<BooleanArray>): Maneuver? {
-        // U-turn has 2 separate vertical legs in the lower half (y = 18..27) and a top arch (y = 0..6)
+        // U-turn has 2 separate vertical legs in the lower half (y = 16..27) and a top arch (y = 0..6)
         var twoLegRows = 0
         var leftLegMass = 0
         var rightLegMass = 0
@@ -245,19 +341,15 @@ object TurnIconClassifier {
             segs.size == 1 && (segs[0].last - segs[0].first) >= 14
         }
         if (twoLegRows >= 7 && topConnected) {
-            // Arrowhead side is wider in y = 16..26
             return if (leftLegMass >= rightLegMass) Maneuver.UTURN_LEFT else Maneuver.UTURN_RIGHT
         }
         return null
     }
 
     private fun detectSharpTurn(grid: Array<BooleanArray>, botMeanX: Double): Maneuver? {
-        // Sharp turn: single stem at bottom on one side, bends sharply back DOWN on opposite side
-        // so the downward arrowhead tip reaches into y = 19..25 (unlike a 90-deg turn whose wing stays higher).
         val bottomSingle = horizontalSegments(grid[29]).size == 1 && horizontalSegments(grid[30]).size == 1
         if (!bottomSingle) return null
 
-        // A 90-degree turn has a long horizontal crossbar in y = 8..15; a sharp turn bends diagonally down.
         val hasHorizontalBar = (8..15).any { y ->
             horizontalSegments(grid[y]).any { (it.last - it.first) >= 18 }
         }
@@ -318,6 +410,20 @@ object TurnIconClassifier {
             }
         }
         return c
+    }
+
+    private fun meanYInColumns(grid: Array<BooleanArray>, xs: IntRange): Double? {
+        var sum = 0
+        var count = 0
+        for (y in 0 until GRID_SIZE) {
+            for (x in xs) {
+                if (grid[y][x]) {
+                    sum += y
+                    count++
+                }
+            }
+        }
+        return if (count > 0) sum.toDouble() / count else null
     }
 
     private fun isOpaqueLight(px: Int): Boolean {

@@ -24,7 +24,7 @@ mod device {
     use crate::nav::{NavState, Screen};
     use crate::proto::{self, Effect};
     use crate::ui::{self, UiCtx};
-    use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME, TOUCH_DOWN};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, MESSAGE, MSG_MAX, PAUSE, RESUME};
     use cmf_wp2_ui::haptic;
 
     cmf_wp2_app::entry!(main);
@@ -33,10 +33,11 @@ mod device {
 
     /// Poll/sync cadence when awaiting live companion updates (ms).
     const SYNC_INTERVAL_MS: u32 = 3000;
-    /// Crown sensitivity: require 3 detents and 400 ms cooldown between page flips.
-    const CROWN_THRESHOLD: i32 = 3;
-    const CROWN_COOLDOWN_MS: u32 = 400;
-    const CROWN_RESET_MS: u32 = 600;
+    /// Anti-accidental-turn crown sensitivity: require 5 deliberate detents in one direction
+    /// within 450 ms, with a 500 ms cooldown between page flips. Screen touch is ignored.
+    const CROWN_THRESHOLD: i32 = 5;
+    const CROWN_COOLDOWN_MS: u32 = 500;
+    const CROWN_RESET_MS: u32 = 450;
 
     // Keep NavigationState off the 8 KiB Zephyr thread stack.
     static mut STATE: NavState = NavState::new();
@@ -169,12 +170,6 @@ mod device {
                                 last_crown_switch_ms = t;
                                 dirty = true;
                             }
-                        }
-                    }
-                    TOUCH_DOWN => {
-                        if state.active {
-                            screen = screen.next();
-                            dirty = true;
                         }
                     }
                     MESSAGE => {

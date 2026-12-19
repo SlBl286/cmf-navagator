@@ -118,6 +118,14 @@ fn apply_state(state: &mut NavState, pkt: &[u8]) -> Effect {
     state.progress_pct = if pkt[17] <= 100 { Some(pkt[17]) } else { None };
     state.current_speed_kmh = if pkt[18] != 0xFF { Some(pkt[18]) } else { None };
 
+    if pkt.len() >= 23 {
+        state.next_maneuver = Maneuver::from_u8(pkt[20]);
+        state.next_distance_m = u16::from_le_bytes([pkt[21], pkt[22]]);
+    } else {
+        state.next_maneuver = Maneuver::None;
+        state.next_distance_m = 0;
+    }
+
     let alerts = pkt[19];
     if resync {
         Effect::ResyncNeeded
